@@ -1,0 +1,5 @@
+# Shell commands the parse agent may run without asking, one per line.
+# This file is agent memory, seeded once: add the CLIs that reach your own
+# data sources (for example an Atlassian CLI for Jira) and reference them
+# from url-tools.md recipes. Comments start with #.
+curl

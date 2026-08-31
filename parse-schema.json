@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["priority", "id", "title", "description", "link", "icon"],
+  "properties": {
+    "priority": {
+      "type": "string",
+      "enum": ["high", "medium", "low", "none"]
+    },
+    "id": {
+      "type": "string",
+      "maxLength": 32,
+      "description": "Short identity label: issue key/number, exact local basename, or canonical web project/product/publication/service name. Empty only if no stable identity exists."
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 70
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "link": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Canonical web URL, original non-web URI, or original local file URI to open."
+    },
+    "icon": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "One Solar Line Duotone slug from the allowed catalog included in the prompt. Never invent a slug."
+    }
+  }
+}

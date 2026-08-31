@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "dc.q",
+  "name": "Q(ueue)",
+  "version": "1.1.0",
+  "author": "Ciprian Dobrea",
+  "license": "MIT",
+  "homepage": "https://github.com/dobrician/omarchy-queue",
+  "description": "A compact working-memory sidebar for links, URIs, local files, folders, and notes.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

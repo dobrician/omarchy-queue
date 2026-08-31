@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Print the clipboard as JSON: {"text":"...","html":"..."}.
+set -euo pipefail
+python3 - <<'PY'
+import json, subprocess
+
+def grab(mime):
+    try:
+        out = subprocess.check_output(
+            ["wl-paste", "--no-newline", "--type", mime],
+            stderr=subprocess.DEVNULL,
+        )
+        return out.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+print(json.dumps({"text": grab("text"), "html": grab("text/html")}))
+PY

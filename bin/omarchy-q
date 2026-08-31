@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# omarchy-q - command line front end for the Q plugin.
+set -euo pipefail
+
+IPC_TARGET="q"
+
+die() {
+  printf 'omarchy-q: %s\n' "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-q <command> [arguments]
+
+Commands:
+  add [--quiet] <reference-or-text>...  Put references or notes on Q (opens it)
+  new                             Open the manual task dialog
+  paste                           Put the clipboard on Q (opens it)
+  remove <uid>...                 Take specific items off Q
+  list                            Print what is on Q
+  count                           Print how many items are on Q
+  clear                           Take everything off Q
+  show | toggle | hide            Slide Q in or out
+  pin | unpin | pin-toggle        Keep it open and reserve its column, or stop
+  position [SIDE]                 Move Q: left or right
+  monitor [NAME]                  Put Q on a monitor (DP-1, eDP-1, HDMI-A-1)
+  reveal [hover|click]            Open on resting at the edge, or only on click
+  handle [on|off]                 Show or hide the marker on the edge
+  width [PX]                      Sidebar thickness in pixels
+  wider | narrower                Grow or shrink Q by 40px
+  help
+EOF
+}
+
+call() {
+  command -v omarchy-shell >/dev/null 2>&1 || die "omarchy-shell is not on PATH"
+  omarchy-shell "$IPC_TARGET" "$@"
+}
+
+payload() {
+  python3 -c 'import json,sys
+args=sys.argv[1:]
+if args[:1]==["--"]:
+    args=args[1:]
+print(json.dumps({"entries": args}))' -- "$@"
+}
+
+add() {
+  local method="add"
+  if [[ ${1-} == "--quiet" || ${1-} == "--no-show" ]]; then
+    method="addQuiet"
+    shift
+  fi
+  [[ $# -gt 0 ]] || die "add needs at least one reference or note"
+  call "$method" "$(payload "$@")"
+}
+
+remove() {
+  [[ $# -gt 0 ]] || die "remove needs at least one id"
+  call remove "$(payload "$@")"
+}
+
+position() {
+  [[ $# -le 1 ]] || die "position accepts one side: left or right"
+  if [[ $# -eq 0 ]]; then
+    call position ""
+    return
+  fi
+  case "$1" in
+    left|right) call position "$1" ;;
+    *) die "position must be left or right" ;;
+  esac
+}
+
+case "${1-help}" in
+  add)          shift; add "$@" ;;
+  new|task)     call newTask ;;
+  paste)        call paste ;;
+  remove|rm)    shift; remove "$@" ;;
+  list)         call list ;;
+  count)        call count ;;
+  clear)        call clear ;;
+  show)         call show ;;
+  hide)         call hide ;;
+  toggle)       call toggle ;;
+  pin)          call pin ;;
+  unpin)        call unpin ;;
+  pin-toggle)   call togglePin ;;
+  position|pos) shift; position "$@" ;;
+  monitor|screen) shift; call monitor "${1-}" ;;
+  reveal)       shift; call reveal "${1-}" ;;
+  handle)       shift; call handle "${1-}" ;;
+  width|size)   shift; call width "${1-}" ;;
+  wider)        call nudge "40" ;;
+  narrower)     call nudge "-40" ;;
+  nudge)        shift; call nudge "${1-40}" ;;
+  hover)        shift; call hover "${1-toggle}" ;;
+  help|-h|--help) usage ;;
+  *)            die "unknown command: $1 (try 'omarchy-q help')" ;;
+esac

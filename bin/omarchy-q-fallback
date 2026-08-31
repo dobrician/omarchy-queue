@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Build a useful, bounded card when the default agent is unavailable."""
+
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+
+
+MAX_ENTRIES = 200
+MAX_SAMPLES = 4
+MAX_DESCRIPTION = 200
+
+
+def compact(value, limit=40):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def clipped(value):
+    return compact(value, MAX_DESCRIPTION)
+
+
+def with_notice(summary, notice):
+    if not notice:
+        return clipped(summary)
+    room = MAX_DESCRIPTION - len(notice) - 1
+    short = compact(summary, max(1, room))
+    return f"{short} {notice}"
+
+
+def human_size(size, ro):
+    value = float(max(0, size))
+    units = ["B", "KB", "MB", "GB", "TB"]
+    unit = units[0]
+    for candidate in units:
+        unit = candidate
+        if value < 1024 or candidate == units[-1]:
+            break
+        value /= 1024
+    number = str(int(round(value))) if value >= 10 or unit == "B" else f"{value:.1f}"
+    if ro:
+        number = number.replace(".", ",")
+    return f"{number} {unit}"
+
+
+def duration_text(seconds, ro):
+    total = max(0, int(round(float(seconds))))
+    if total < 60:
+        return f"{total} s"
+    minutes, seconds = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} min {seconds} s" if seconds else f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def folder_summary(path, ro):
+    entries = []
+    truncated = False
+    try:
+        with os.scandir(path) as scan:
+            for entry in scan:
+                if len(entries) >= MAX_ENTRIES:
+                    truncated = True
+                    break
+                entries.append(entry)
+    except OSError:
+        return (
+            "Folder inaccesibil" if ro else "Folder unavailable",
+            "Folderul nu a putut fi citit." if ro else "The folder could not be read.",
+            "folder",
+        )
+
+    if not entries:
+        return (
+            "Folder gol" if ro else "Empty folder",
+            "Nu conține fișiere sau subfoldere." if ro else "Contains no files or subfolders.",
+            "folder",
+        )
+
+    folders = sum(1 for entry in entries if entry.is_dir(follow_symlinks=False))
+    files = len(entries) - folders
+    count = len(entries)
+    if ro:
+        amount = f"cel puțin {count}" if truncated else str(count)
+        parts = []
+        if folders:
+            parts.append(f"{folders} folder" if folders == 1 else f"{folders} foldere")
+        if files:
+            parts.append(f"{files} fișier" if files == 1 else f"{files} fișiere")
+        detail = " și ".join(parts)
+        title = f"{amount} {'element' if count == 1 and not truncated else 'elemente'}"
+        summary = f"{detail}."
+        sample_label = "Include"
+    else:
+        amount = f"at least {count}" if truncated else str(count)
+        parts = []
+        if folders:
+            parts.append(f"{folders} folder" + ("s" if folders != 1 else ""))
+        if files:
+            parts.append(f"{files} file" + ("s" if files != 1 else ""))
+        detail = " and ".join(parts)
+        title = f"{amount} item" + ("s" if count != 1 or truncated else "")
+        summary = f"{detail}."
+        sample_label = "Includes"
+
+    visible = sorted((entry.name for entry in entries if not entry.name.startswith(".")), key=str.casefold)
+    samples = visible[:MAX_SAMPLES]
+    if samples:
+        summary += f" {sample_label} " + ", ".join(compact(name, 28) for name in samples) + "."
+    return (title, clipped(summary), "folder")
+
+
+def codec_label(value):
+    labels = {"h264": "H.264", "hevc": "H.265", "aac": "AAC", "av1": "AV1", "vp9": "VP9"}
+    raw = str(value or "")
+    return labels.get(raw.lower(), raw.upper())
+
+
+def media_summary(path, extension, size, ro):
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries",
+                "format=duration:stream=codec_type,codec_name,width,height",
+                "-of", "json", "--", path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        probe = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+
+    streams = probe.get("streams") or []
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    if not video and not audio:
+        return None
+
+    kind = "Video" if video else "Audio"
+    parts = [f"{kind} {extension}".strip()]
+    duration = (probe.get("format") or {}).get("duration")
+    if duration:
+        parts.append(duration_text(duration, ro))
+    if video and video.get("width") and video.get("height"):
+        parts.append(f"{video['width']}×{video['height']}")
+    codecs = [codec_label(stream.get("codec_name")) for stream in (video, audio) if stream and stream.get("codec_name")]
+    if codecs:
+        parts.append(" + ".join(codecs))
+    parts.append(human_size(size, ro))
+    return ", ".join(parts) + "."
+
+
+def file_summary(path, ro):
+    extension = os.path.splitext(path)[1].lstrip(".").upper()
+    if extension:
+        title = f"Fișier {extension}" if ro else f"{extension} file"
+    else:
+        title = "Fișier local" if ro else "Local file"
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return (title, "Fișierul nu a putut fi citit." if ro else "The file could not be read.", "file")
+
+    mime = mimetypes.guess_type(path)[0] or ""
+    if mime.startswith(("video/", "audio/")):
+        media = media_summary(path, extension, size, ro)
+        if media and mime.startswith("video/"):
+            return ("Fișier video" if ro else "Video file", clipped(media), "video-frame-play-horizontal")
+        if media:
+            return (title, clipped(media), "file")
+    return (title, f"{title}, {human_size(size, ro)}.", "file")
+
+
+def agent_name(reason):
+    parts = reason.split(":")
+    return compact(parts[1], 24).capitalize() if len(parts) > 1 and parts[1] else "The default agent"
+
+
+def main():
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: omarchy-q-fallback META_JSON REASON")
+    meta = json.loads(sys.argv[1])
+    reason = sys.argv[2]
+    language = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "en").split(".")[0].split("_")[0]
+    ro = language == "ro"
+    kind = meta.get("kind")
+    path = meta.get("local_path") or ""
+    if reason.startswith("reauth:"):
+        name = compact(reason.split(":", 1)[1], 24).capitalize()
+        notice = f"{name} necesită reautentificare." if ro else f"{name} needs reauthentication."
+    elif reason == "agent-missing":
+        notice = "Agentul implicit nu este instalat." if ro else "The default agent is not installed."
+    elif reason == "agent-unset":
+        notice = "Nu este setat niciun agent implicit." if ro else "No default agent is configured."
+    elif reason.startswith("agent-unsupported:"):
+        name = compact(reason.split(":", 1)[1], 24)
+        notice = f"Agentul implicit {name} nu este încă suportat." if ro else f"Default agent {name} is not supported yet."
+    elif reason.startswith("agent-no-result"):
+        name = agent_name(reason)
+        notice = f"{name} nu a returnat un rezultat." if ro else f"{name} returned no result."
+    elif reason.startswith("agent-timeout:"):
+        name = agent_name(reason)
+        seconds = reason.split(":")[2] if reason.count(":") >= 2 else "60"
+        notice = f"{name} nu a răspuns în {seconds} s." if ro else f"{name} did not answer within {seconds} s."
+    elif reason.startswith("agent-failed:"):
+        name = agent_name(reason)
+        code = reason.split(":")[2] if reason.count(":") >= 2 else "?"
+        notice = (f"{name} a eșuat (cod {code}); vezi q-agent/last-parse.log." if ro
+                  else f"{name} failed (exit {code}); see q-agent/last-parse.log.")
+    else:
+        notice = "Agentul implicit nu a putut procesa referința." if ro else "The default agent could not process this reference."
+
+    local = kind in {"folder", "file", "missing-local"}
+    identifier = compact(meta.get("label"), 32) if local else ""
+    if kind == "folder":
+        title, description, icon = folder_summary(path, ro)
+    elif kind == "file":
+        title, description, icon = file_summary(path, ro)
+    elif kind == "missing-local":
+        title = "Cale locală lipsă" if ro else "Missing local path"
+        description = "Calea locală nu mai există." if ro else "The local path no longer exists."
+        icon = "file"
+    else:
+        title = compact(meta.get("label"), 70)
+        description = notice
+        icon = "letter" if str(meta.get("reference", "")).lower().startswith("mailto:") else "global"
+
+    if local:
+        description = with_notice(description, notice)
+
+    print(json.dumps({
+        "priority": "none",
+        "id": identifier,
+        "title": title,
+        "description": clipped(description),
+        "link": meta.get("reference", ""),
+        "icon": icon,
+        "failed": True,
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
