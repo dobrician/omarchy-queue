@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+"use strict"
+
+const fs = require("fs")
+const path = require("path")
+const Model = require(path.join(__dirname, "..", "QModel.js"))
+
+function compact(value, limit) {
+  const text = String(value || "")
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  return text.length <= limit ? text : text.slice(0, limit - 1).trimEnd() + "…"
+}
+
+function main() {
+  if (process.argv.length !== 5)
+    throw new Error("usage: omarchy-q-finalize CONTEXT ALLOWED_ICONS AGENT_OUTPUT")
+
+  const context = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))
+  const allowed = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
+    .map(Model.normalizeIcon)
+    .filter(Boolean)
+  const parsed = Model.parseAgentOutput(fs.readFileSync(process.argv[4], "utf8")) || {}
+  const proposedIcon = Model.normalizeIcon(parsed.icon)
+  const defaultIcon = Model.normalizeIcon(context.default_icon)
+  const icon = allowed.includes(proposedIcon)
+    ? proposedIcon
+    : (allowed.includes(defaultIcon) ? defaultIcon : (allowed[0] || "global"))
+  const local = ["file", "folder", "unavailable-local", "unsupported-local"].includes(context.kind)
+
+  process.stdout.write(JSON.stringify({
+    priority: Model.normalizePriority(parsed.priority),
+    id: compact(local ? context.id : parsed.id, 32),
+    title: compact(parsed.title || context.title_hint || context.id || context.host, 70),
+    description: compact(parsed.description || context.summary || context.error, 200),
+    link: context.reference,
+    icon
+  }))
+}
+
+try {
+  main()
+} catch (error) {
+  process.stderr.write(`omarchy-q-finalize: ${error.message}\n`)
+  process.exit(2)
+}

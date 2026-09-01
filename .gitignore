@@ -1,0 +1,10 @@
+*.qmlc
+*.jsc
+.qmlcache/
+*~
+
+# Local development handovers; never publish these files.
+/AGENTS.md
+/HANDOVER.md
+/HANDOVER-GROK.md
+__pycache__/

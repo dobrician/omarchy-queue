@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Acquire a bounded, inert observation from one dropped reference."""
+
+import html
+from html.parser import HTMLParser
+import http.client
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import resource
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+
+
+MAX_TEXT_BYTES = 32 * 1024
+MAX_WEB_BYTES = 256 * 1024
+MAX_WEB_TEXT = 24 * 1024
+MAX_ENTRIES = 200
+MAX_SAMPLES = 4
+MAX_REDIRECTS = 3
+ACQUIRE_SECONDS = 15
+WEB_SECONDS = 12
+MEDIA_EXTENSIONS = {
+    ".aac", ".avi", ".flac", ".m4a", ".mkv", ".mov", ".mp3", ".mp4",
+    ".ogg", ".opus", ".wav", ".webm",
+}
+TEXT_EXTENSIONS = {
+    ".c", ".cc", ".conf", ".cpp", ".css", ".csv", ".go", ".h", ".hpp",
+    ".htm", ".html", ".ini", ".java", ".js", ".json", ".jsx", ".log",
+    ".md", ".py", ".qml", ".rb", ".rs", ".rst", ".sh", ".sql", ".toml",
+    ".ts", ".tsx", ".txt", ".xml", ".yaml", ".yml",
+}
+SENSITIVE_NAMES = {
+    ".env", ".netrc", "auth.json", "credentials", "credentials.json",
+    "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa",
+}
+SENSITIVE_SUFFIXES = {".key", ".p12", ".pfx", ".pem"}
+
+
+def language_is_ro():
+    language = os.environ.get("LC_ALL") or os.environ.get("LANG") or "en"
+    return language.split(".", 1)[0].split("_", 1)[0] == "ro"
+
+
+RO = language_is_ro()
+
+
+def compact(value, limit):
+    text = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def deadline_reached(_signum, _frame):
+    raise TimeoutError("acquisition deadline reached")
+
+
+def clean_text(value, limit=MAX_WEB_TEXT):
+    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", str(value or ""))
+    text = text.replace("\x00", "")
+    text = "".join(ch if ch in "\n\t" or ord(ch) >= 32 else " " for ch in text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:limit]
+
+
+def human_size(size):
+    value = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            number = str(int(round(value))) if value >= 10 or unit == "B" else f"{value:.1f}"
+            if RO:
+                number = number.replace(".", ",")
+            return f"{number} {unit}"
+        value /= 1024
+
+
+def duration_text(seconds):
+    total = max(0, int(round(float(seconds))))
+    if total < 60:
+        return f"{total} s"
+    minutes, seconds = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} min {seconds} s" if seconds else f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def observation(reference, kind, **values):
+    result = {
+        "reference": reference,
+        "kind": kind,
+        "host": "",
+        "id": "",
+        "title_hint": "",
+        "summary": "",
+        "content": "",
+        "default_icon": "global",
+        "error": "",
+    }
+    result.update(values)
+    return result
+
+
+def open_without_symlinks(path):
+    normalized = os.path.normpath(path)
+    if not os.path.isabs(normalized):
+        raise OSError("path is not absolute")
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+    directory_flags = flags | os.O_DIRECTORY
+    fd = os.open("/", directory_flags)
+    try:
+        parts = [part for part in normalized.split(os.sep) if part]
+        if not parts:
+            return fd
+        for index, part in enumerate(parts):
+            next_fd = os.open(
+                part,
+                directory_flags if index < len(parts) - 1 else flags,
+                dir_fd=fd,
+            )
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def folder_details(fd):
+    folders = files = 0
+    visible = []
+    truncated = False
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if folders + files >= MAX_ENTRIES:
+                truncated = True
+                break
+            try:
+                directory = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            folders += int(directory)
+            files += int(not directory)
+            if not entry.name.startswith("."):
+                visible.append(clean_text(entry.name, 80))
+    count = folders + files
+    if not count:
+        return (
+            "Folder gol" if RO else "Empty folder",
+            "Nu conține fișiere sau subfoldere." if RO else "Contains no files or subfolders.",
+        )
+    if RO:
+        amount = f"cel puțin {count}" if truncated else str(count)
+        parts = []
+        if folders:
+            parts.append(f"{folders} folder" if folders == 1 else f"{folders} foldere")
+        if files:
+            parts.append(f"{files} fișier" if files == 1 else f"{files} fișiere")
+        title = f"{amount} {'element' if count == 1 and not truncated else 'elemente'}"
+        summary = " și ".join(parts) + "."
+        sample_label = "Include"
+    else:
+        amount = f"at least {count}" if truncated else str(count)
+        title = f"{amount} item" + ("s" if count != 1 or truncated else "")
+        parts = []
+        if folders:
+            parts.append(f"{folders} folder" + ("s" if folders != 1 else ""))
+        if files:
+            parts.append(f"{files} file" + ("s" if files != 1 else ""))
+        summary = " and ".join(parts) + "."
+        sample_label = "Includes"
+    samples = sorted(filter(None, visible), key=str.casefold)[:MAX_SAMPLES]
+    if samples:
+        summary += f" {sample_label} " + ", ".join(compact(name, 28) for name in samples) + "."
+    return title, compact(summary, 200)
+
+
+def probe_media(fd, extension, size):
+    executable = shutil.which("ffprobe")
+    sandbox = "/usr/bin/bwrap"
+    if not executable or not os.path.isfile(sandbox):
+        return None
+    command = [
+        sandbox, "--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp",
+        "--clearenv", "--setenv", "LC_ALL", "C",
+        "--ro-bind", executable, "/usr/bin/ffprobe", "--", "/usr/bin/ffprobe",
+        "-v", "error", "-protocol_whitelist", "pipe",
+        "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
+        "-of", "json", "-i", "pipe:0",
+    ]
+
+    def limits():
+        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)
+        resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024,) * 2)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+
+    try:
+        with os.fdopen(os.dup(fd), "rb") as source, tempfile.TemporaryFile() as output:
+            subprocess.run(
+                command,
+                stdin=source,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+                env={"LC_ALL": "C"},
+                preexec_fn=limits,
+            )
+            output.seek(0)
+            payload = json.loads(output.read(64 * 1024).decode("utf-8", "strict"))
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    streams = payload.get("streams") or []
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    if not video and not audio:
+        return None
+    labels = {"h264": "H.264", "hevc": "H.265", "aac": "AAC", "av1": "AV1", "vp9": "VP9"}
+    parts = [f"{'Video' if video else 'Audio'} {extension}".strip()]
+    duration = (payload.get("format") or {}).get("duration")
+    if duration:
+        parts.append(duration_text(duration))
+    if video and video.get("width") and video.get("height"):
+        parts.append(f"{video['width']}×{video['height']}")
+    codecs = []
+    for stream in (video, audio):
+        codec = str((stream or {}).get("codec_name") or "")
+        if codec:
+            codecs.append(labels.get(codec.lower(), codec.upper()))
+    if codecs:
+        parts.append(" + ".join(codecs))
+    parts.append(human_size(size))
+    return ", ".join(parts) + ".", bool(video)
+
+
+def archive_listing(fd, size):
+    if size < 22:
+        return ""
+    try:
+        tail_size = min(size, 65_557)
+        tail = os.pread(fd, tail_size, size - tail_size)
+        marker = tail.rfind(b"PK\x05\x06")
+        if marker < 0 or marker + 22 > len(tail):
+            return ""
+        _, disk, directory_disk, disk_entries, total_entries, directory_size, directory_offset, _ = struct.unpack_from("<4s4H2LH", tail, marker)
+        if disk or directory_disk or disk_entries != total_entries:
+            return ""
+        if total_entries == 0xFFFF or directory_size == 0xFFFFFFFF or directory_offset == 0xFFFFFFFF:
+            return ""
+        if directory_size > 256 * 1024 or directory_offset + directory_size > size:
+            return ""
+        directory = os.pread(fd, directory_size, directory_offset)
+        names = []
+        offset = 0
+        for _ in range(min(total_entries, 64)):
+            if offset + 46 > len(directory) or directory[offset:offset + 4] != b"PK\x01\x02":
+                return ""
+            fields = struct.unpack_from("<4s6H3L5H2L", directory, offset)
+            flags, name_size, extra_size, comment_size = fields[3], fields[10], fields[11], fields[12]
+            start = offset + 46
+            end = start + name_size
+            next_offset = end + extra_size + comment_size
+            if next_offset > len(directory):
+                return ""
+            encoding = "utf-8" if flags & 0x800 else "cp437"
+            names.append(clean_text(directory[start:end].decode(encoding, "replace"), 120))
+            offset = next_offset
+    except (OSError, struct.error):
+        return ""
+    visible = [name for name in names if name and not name.startswith(".")]
+    if not visible:
+        return "Archive contains no visible entries."
+    suffix = " (listing truncated)" if total_entries > len(names) else ""
+    return "Archive entries" + suffix + ": " + ", ".join(visible)
+
+
+def readable_text(fd, name, size):
+    lower = name.lower()
+    extension = os.path.splitext(lower)[1]
+    if lower in SENSITIVE_NAMES or extension in SENSITIVE_SUFFIXES or name.startswith("."):
+        return ""
+    if extension not in TEXT_EXTENSIONS or size > 8 * 1024 * 1024:
+        return ""
+    os.lseek(fd, 0, os.SEEK_SET)
+    raw = os.read(fd, MAX_TEXT_BYTES + 1)[:MAX_TEXT_BYTES]
+    if b"\x00" in raw:
+        return ""
+    decoded = raw.decode("utf-8", "replace")
+    printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in decoded)
+    if decoded and printable / len(decoded) < 0.85:
+        return ""
+    return clean_text(decoded, MAX_TEXT_BYTES)
+
+
+def acquire_local(reference, path):
+    name = os.path.basename(path.rstrip(os.sep)) or os.sep
+    try:
+        fd = open_without_symlinks(path)
+    except OSError as error:
+        message = "Calea nu poate fi citită fără a urma legături simbolice." if RO else "The path cannot be read without following symbolic links."
+        return observation(reference, "unavailable-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file", error=error.__class__.__name__)
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                title, summary = folder_details(fd)
+            except OSError:
+                title = "Folder inaccesibil" if RO else "Folder unavailable"
+                summary = "Folderul nu a putut fi citit." if RO else "The folder could not be read."
+            return observation(reference, "folder", id=compact(name, 32), title_hint=title, summary=summary, default_icon="folder")
+        if not stat.S_ISREG(info.st_mode):
+            message = "Tipul special de fișier nu este citit." if RO else "Special file types are not read."
+            return observation(reference, "unsupported-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file")
+        extension = os.path.splitext(name)[1]
+        extension_label = extension.lstrip(".").upper()
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        default_icon = "document-text" if extension.lower() in TEXT_EXTENSIONS else "file"
+        title = (f"Fișier {extension_label}" if RO else f"{extension_label} file") if extension_label else ("Fișier local" if RO else "Local file")
+        summary = f"{mime}, {human_size(info.st_size)}."
+        content = ""
+        if extension.lower() in MEDIA_EXTENSIONS:
+            media = probe_media(fd, extension_label, info.st_size)
+            if media:
+                summary, is_video = media
+                title = "Fișier video" if RO and is_video else "Video file" if is_video else title
+                default_icon = "video-frame-play-horizontal" if is_video else "music-note"
+        elif extension.lower() == ".zip":
+            content = archive_listing(fd, info.st_size)
+            default_icon = "zip-file"
+        else:
+            content = readable_text(fd, name, info.st_size)
+        return observation(
+            reference,
+            "file",
+            id=compact(name, 32),
+            title_hint=title,
+            summary=compact(summary, 200),
+            content=content,
+            default_icon=default_icon,
+        )
+    finally:
+        os.close(fd)
+
+
+def public_endpoints(host, port):
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as error:
+        raise OSError("DNS lookup failed") from error
+    endpoints = []
+    seen = set()
+    for family, socktype, proto, _, address in records:
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_global:
+            raise PermissionError("host resolves to a non-public address")
+        key = (family, address)
+        if key not in seen:
+            seen.add(key)
+            endpoints.append((family, socktype, proto, address))
+    if not endpoints:
+        raise OSError("DNS returned no usable address")
+    return endpoints
+
+
+def safe_web_url(value):
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("URL contains control characters")
+    parts = urlsplit(value)
+    scheme = parts.scheme.lower()
+    if scheme == "http":
+        scheme = "https"
+    if scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise ValueError("only credential-free HTTPS URLs are fetched")
+    if parts.port not in (None, 443):
+        raise ValueError("only the standard HTTPS port is fetched")
+    host = parts.hostname.encode("idna").decode("ascii").lower()
+    netloc = f"[{host}]" if ":" in host else host
+    path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="%:@!$&'()*+,;=/?-._~")
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def https_get_once(url, deadline):
+    parts = urlsplit(url)
+    host = parts.hostname
+    endpoints = public_endpoints(host, 443)
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    host_header = f"[{host}]" if ":" in host else host
+    context = ssl.create_default_context()
+    last_error = None
+    for family, socktype, proto, address in endpoints[:2]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fetch deadline reached")
+        raw = socket.socket(family, socktype, proto)
+        raw.settimeout(min(5, remaining))
+        tls = None
+        try:
+            raw.connect(address)
+            tls = context.wrap_socket(raw, server_hostname=host)
+            request = (
+                f"GET {target} HTTP/1.1\r\nHost: {host_header}\r\n"
+                "User-Agent: Q-Omarchy/1\r\nAccept: text/html,text/plain,application/json,application/xml;q=0.8\r\n"
+                "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            )
+            tls.sendall(request.encode("ascii"))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("fetch deadline reached")
+            tls.settimeout(min(5, remaining))
+            response = http.client.HTTPResponse(tls)
+            response.begin()
+            if response.status < 200 or response.status >= 300:
+                return response.status, response.headers, b""
+            encoding = (response.headers.get("Content-Encoding") or "identity").lower()
+            if encoding != "identity":
+                raise ValueError("encoded responses are not accepted")
+            length = response.headers.get("Content-Length")
+            if length and int(length) > MAX_WEB_BYTES:
+                raise ValueError("response exceeds the size limit")
+            chunks = []
+            size = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("fetch deadline reached")
+                tls.settimeout(min(5, remaining))
+                chunk = response.read1(min(16 * 1024, MAX_WEB_BYTES + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_WEB_BYTES:
+                    raise ValueError("response exceeds the size limit")
+            return response.status, response.headers, b"".join(chunks)
+        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as error:
+            last_error = error
+        finally:
+            (tls or raw).close()
+    raise OSError(str(last_error or "connection failed"))
+
+
+class PageText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.in_title = False
+        self.title = []
+        self.title_size = 0
+        self.description = ""
+        self.text = []
+        self.text_size = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in {"script", "style", "svg", "noscript", "template"}:
+            self.depth += 1
+        if self.depth:
+            return
+        if tag == "title":
+            self.in_title = True
+        values = {str(key).lower(): str(value or "") for key, value in attrs}
+        if tag == "meta" and values.get("content"):
+            identity = (values.get("name") or values.get("property") or "").lower()
+            if identity in {"description", "og:description", "twitter:description"} and not self.description:
+                self.description = compact(values["content"], 300)
+            if identity in {"og:title", "twitter:title"} and not self.title:
+                value = compact(values["content"], 300)
+                self.title.append(value)
+                self.title_size = len(value)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in {"script", "style", "svg", "noscript", "template"} and self.depth:
+            self.depth -= 1
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.depth:
+            return
+        value = data.strip()
+        if not value:
+            return
+        if self.in_title and self.title_size < 300:
+            fragment = value[:300 - self.title_size]
+            self.title.append(fragment)
+            self.title_size += len(fragment)
+        if self.text_size < MAX_WEB_TEXT:
+            fragment = value[:MAX_WEB_TEXT - self.text_size]
+            self.text.append(fragment)
+            self.text_size += len(fragment)
+
+
+def web_text(headers, body):
+    content_type = (headers.get_content_type() or "").lower()
+    allowed = content_type.startswith("text/") or content_type in {
+        "application/json", "application/ld+json", "application/xhtml+xml", "application/xml",
+    }
+    if not allowed:
+        raise ValueError(f"unsupported content type: {content_type or 'unknown'}")
+    charset = headers.get_content_charset() or "utf-8"
+    try:
+        decoded = body.decode(charset, "replace")
+    except LookupError:
+        decoded = body.decode("utf-8", "replace")
+    if "html" not in content_type:
+        return "", "", clean_text(decoded)
+    parser = PageText()
+    parser.feed(decoded)
+    return (
+        compact(html.unescape(" ".join(parser.title)), 140),
+        compact(html.unescape(parser.description), 300),
+        clean_text(html.unescape("\n".join(parser.text))),
+    )
+
+
+def acquire_web(reference):
+    original = urlsplit(reference)
+    host = (original.hostname or "").lower()
+    deadline = time.monotonic() + WEB_SECONDS
+    try:
+        current = safe_web_url(reference)
+        for redirects in range(MAX_REDIRECTS + 1):
+            status, headers, body = https_get_once(current, deadline)
+            if status in {301, 302, 303, 307, 308}:
+                if redirects == MAX_REDIRECTS or not headers.get("Location"):
+                    raise ValueError("redirect limit reached")
+                current = safe_web_url(urljoin(current, headers["Location"]))
+                continue
+            if status in {401, 403}:
+                message = "Pagina necesită autentificare." if RO else "The page requires authentication."
+                return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=f"http-{status}")
+            if status < 200 or status >= 300:
+                raise ValueError(f"HTTP {status}")
+            title, description, content = web_text(headers, body)
+            return observation(
+                reference,
+                "web",
+                host=host,
+                id="",
+                title_hint=title or compact(host, 70),
+                summary=description,
+                content=content,
+                default_icon="global",
+            )
+    except (OSError, ValueError, PermissionError) as error:
+        message = "Pagina nu a putut fi citită în siguranță." if RO else "The page could not be fetched safely."
+        return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=compact(str(error), 120))
+
+
+def acquire(reference):
+    if not reference or len(reference) > 4096:
+        raise ValueError("invalid reference length")
+    if any(ord(ch) < 32 for ch in reference):
+        raise ValueError("reference contains control characters")
+    parts = urlsplit(reference)
+    scheme = parts.scheme.lower()
+    if scheme in {"javascript", "vbscript", "data"}:
+        raise ValueError("unsafe reference scheme")
+    if reference.startswith("/"):
+        return acquire_local(reference, reference)
+    if scheme == "file" and parts.netloc.lower() in {"", "localhost"}:
+        return acquire_local(reference, unquote(parts.path))
+    if scheme in {"http", "https"}:
+        return acquire_web(reference)
+    if scheme:
+        label = compact(parts.path.rsplit("/", 1)[-1] or parts.netloc or scheme, 70)
+        icon = "letter" if scheme == "mailto" else "global"
+        return observation(reference, "uri", id="", title_hint=label, summary=f"{scheme} URI", default_icon=icon)
+    raise ValueError("reference must be a URI or absolute path")
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: omarchy-q-acquire REFERENCE")
+    signal.signal(signal.SIGALRM, deadline_reached)
+    signal.setitimer(signal.ITIMER_REAL, ACQUIRE_SECONDS)
+    try:
+        result = acquire(sys.argv[1].strip())
+    except (OSError, ValueError) as error:
+        print(f"omarchy-q-acquire: {error}", file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()
