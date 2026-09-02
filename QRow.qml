@@ -29,6 +29,12 @@ Rectangle {
   property string status: "ready"
   property string kind: "link"
   property string icon: ""
+  property bool safeModeLimited: false
+  property bool approvalRequired: false
+  property string approvalAgent: ""
+  property string approvalAction: ""
+  property string approvalReason: ""
+  property string approvalDetail: ""
 
   readonly property string heading: Model.displayTitle({ ticketId: row.ticketId, title: row.title })
   readonly property string plainTitle: Model.stripTicketPrefix(row.title, row.ticketId)
@@ -37,8 +43,61 @@ Rectangle {
   readonly property color priorityColor: row.fixedPriorityColor !== "" ? row.fixedPriorityColor : row.muted
   readonly property real priorityOpacity: row.fixedPriorityColor !== "" ? 1 : 0.14
   readonly property bool isDone: row.status === "done"
-  readonly property bool showActions: hover.hovered && !body.dragging
-  readonly property bool actionHovered: doneGhost.hovered || trashGhost.hovered
+  readonly property bool isApproval: row.status === "approval" && row.approvalRequired
+  readonly property color approvalHighlight: "#e8913a"
+  readonly property color approvalAccept: "#2f9e44"
+  readonly property color approvalReject: "#e3342f"
+  readonly property color safeModeWarning: "#d6a85f"
+  readonly property bool showActions: row.isApproval || (hover.hovered && !body.dragging)
+  readonly property bool actionHovered: approveGhost.hovered || denyGhost.hovered
+                                         || doneGhost.hovered || trashGhost.hovered
+  readonly property string approvalTip: "Allow this action once"
+
+  function richText(value) {
+    return String(value || "").replace(/&/g, "&amp;")
+                                 .replace(/</g, "&lt;")
+                                 .replace(/>/g, "&gt;")
+                                 .replace(/\"/g, "&quot;")
+  }
+
+  function splitDescriptionLine(value, availableWidth) {
+    var text = String(value || "").trim()
+    var width = Math.max(1, availableWidth)
+    if (text === "" || descMetrics.advanceWidth(text) <= width)
+      return [text, ""]
+    var low = 1
+    var high = text.length
+    while (low < high) {
+      var middle = Math.ceil((low + high) / 2)
+      if (descMetrics.advanceWidth(text.slice(0, middle)) <= width)
+        low = middle
+      else
+        high = middle - 1
+    }
+    var cut = low
+    var space = text.lastIndexOf(" ", cut)
+    if (space > 0)
+      cut = space
+    return [text.slice(0, cut).trim(), text.slice(cut).trim()]
+  }
+
+  function descriptionMarkup(availableWidth) {
+    var label = row.safeModeLimited && !row.isApproval ? "Limited" : ""
+    var plain = (label !== "" ? label + " " : "") + row.description
+    var lines = row.splitDescriptionLine(plain, availableWidth)
+    var first = lines[0]
+    var second = lines[1]
+    if (second !== "")
+      second = descMetrics.elidedText(second, Text.ElideRight, Math.max(1, availableWidth))
+    var firstMarkup = row.richText(first)
+    if (label !== "" && first.indexOf(label) === 0) {
+      var rest = first.slice(label.length).trim()
+      firstMarkup = '<font color="' + String(row.safeModeWarning)
+                    + '">' + label + '</font>'
+                    + (rest !== "" ? " " + row.richText(rest) : "")
+    }
+    return firstMarkup + (second !== "" ? "<br>" + row.richText(second) : "")
+  }
 
   readonly property string actionHint: {
     if (row.buttonTip !== "")
@@ -51,6 +110,10 @@ Rectangle {
   }
 
   readonly property string buttonTip: {
+    if (approveGhost.hovered)
+      return row.approvalTip
+    if (denyGhost.hovered)
+      return "Deny this action"
     if (doneGhost.hovered)
       return row.isDone ? "Mark as undone" : "Mark as done"
     if (trashGhost.hovered)
@@ -60,7 +123,15 @@ Rectangle {
 
   readonly property string itemTip: {
     var parts = [row.heading]
-    if (row.description !== "")
+    if (row.isApproval && row.approvalAction !== "")
+      parts.push(row.approvalAction)
+    if (row.isApproval && row.approvalReason !== "")
+      parts.push(row.approvalReason)
+    if (row.isApproval && row.approvalDetail !== "")
+      parts.push(row.approvalDetail)
+    if (!row.isApproval && row.safeModeLimited)
+      parts.push("This result is limited")
+    if (!row.isApproval && row.description !== "")
       parts.push(row.description)
     if (row.link !== "")
       parts.push(row.link)
@@ -70,6 +141,8 @@ Rectangle {
   signal openRequested()
   signal completeRequested()
   signal trashRequested()
+  signal approvalGranted()
+  signal approvalDenied()
   signal reorderRequested(int from, int to)
   signal tooltipShow(string text)
   signal tooltipHide()
@@ -125,9 +198,12 @@ Rectangle {
   scale: body.dragging ? 1.015 : 1
 
   radius: Style.cornerRadius
-  color: hover.hovered || body.dragging ? row.fillHover : row.fill
-  border.width: hover.hovered || body.dragging ? Math.max(1, Style.space(1)) : 0
-  border.color: Util.alpha(row.accent, body.dragging ? 0.78 : 0.35)
+  color: row.isApproval
+         ? Util.alpha(row.approvalHighlight, hover.hovered ? 0.20 : 0.13)
+         : (hover.hovered || body.dragging ? row.fillHover : row.fill)
+  border.width: row.isApproval || hover.hovered || body.dragging ? Math.max(1, Style.space(1)) : 0
+  border.color: Util.alpha(row.isApproval ? row.approvalHighlight : row.accent,
+                           row.isApproval || body.dragging ? 0.78 : 0.35)
   opacity: body.dragging ? 0.96 : (row.isDone ? 0.42 : 1)
   z: body.dragging ? 100 : (row.reorderTranslation !== 0 ? 2 : 0)
   layer.enabled: body.dragging
@@ -158,8 +234,8 @@ Rectangle {
     anchors.bottom: parent.bottom
     width: Style.space(4)
     radius: width / 2
-    color: row.priorityColor
-    opacity: row.priorityOpacity
+    color: row.isApproval ? row.approvalHighlight : row.priorityColor
+    opacity: row.isApproval ? 1 : row.priorityOpacity
     visible: row.status !== "pending"
   }
 
@@ -332,11 +408,46 @@ Rectangle {
     z: 3
 
     QIconButton {
+      id: approveGhost
+      embedTooltip: false
+      width: parent.width
+      height: Math.max(Style.space(22), (actionCol.height - actionCol.spacing) / 2)
+      visible: row.isApproval
+      fontFamily: row.fontFamily
+      foreground: row.foreground
+      accent: row.accent
+      muted: row.muted
+      filled: true
+      fillColor: row.approvalAccept
+      icon: "✓"
+      tooltip: row.approvalTip
+      onClicked: row.approvalGranted()
+    }
+
+    QIconButton {
+      id: denyGhost
+      embedTooltip: false
+      width: parent.width
+      height: Math.max(Style.space(22), (actionCol.height - actionCol.spacing) / 2)
+      visible: row.isApproval
+      fontFamily: row.fontFamily
+      foreground: row.foreground
+      accent: row.accent
+      muted: row.muted
+      danger: true
+      filled: true
+      fillColor: row.approvalReject
+      icon: "✕"
+      tooltip: "Keep the safe-mode result"
+      onClicked: row.approvalDenied()
+    }
+
+    QIconButton {
       id: doneGhost
       embedTooltip: false
       width: parent.width
       height: Math.max(Style.space(22), (actionCol.height - actionCol.spacing) / 2)
-      visible: row.showActions || row.isDone
+      visible: !row.isApproval && (row.showActions || row.isDone)
       fontFamily: row.fontFamily
       foreground: row.foreground
       accent: row.accent
@@ -352,7 +463,7 @@ Rectangle {
       embedTooltip: false
       width: parent.width
       height: Math.max(Style.space(22), (actionCol.height - actionCol.spacing) / 2)
-      visible: row.showActions
+      visible: !row.isApproval && row.showActions
       danger: true
       fontFamily: row.fontFamily
       foreground: row.foreground
@@ -375,7 +486,7 @@ Rectangle {
     textFormat: Text.PlainText
     font.family: row.fontFamily
     font.pixelSize: Style.font.caption
-    color: row.accent
+    color: row.isApproval ? row.approvalHighlight : row.accent
   }
 
   Column {
@@ -397,7 +508,7 @@ Rectangle {
         visible: row.ticketId !== ""
         text: row.ticketId
         textFormat: Text.PlainText
-        color: row.accent
+        color: row.isApproval ? row.approvalHighlight : row.accent
         font.family: row.fontFamily
         font.pixelSize: Style.font.bodySmall
         font.bold: true
@@ -420,13 +531,12 @@ Rectangle {
       width: parent.width
       height: row.descBlock
       visible: !row.compact
-      text: row.description
-      textFormat: Text.PlainText
-      wrapMode: Text.Wrap
-      maximumLineCount: 2
-      elide: Text.ElideRight
+      text: row.descriptionMarkup(width)
+      textFormat: Text.StyledText
+      wrapMode: Text.NoWrap
       verticalAlignment: Text.AlignTop
-      color: row.status === "failed" ? Color.urgent : row.muted
+      color: row.status === "failed" ? Color.urgent
+             : (row.isApproval ? row.approvalHighlight : row.muted)
       font.family: row.fontFamily
       font.pixelSize: Style.font.caption
     }

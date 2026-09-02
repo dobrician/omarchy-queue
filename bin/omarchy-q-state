@@ -93,22 +93,22 @@ if mode == "read":
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > count:
             sys.exit(0)
-        out = b''
+        out = bytearray()
         while len(out) < count:
             chunk = os.read(fd, count - len(out))
             if not chunk:
                 break
-            out += chunk
+            out.extend(chunk)
     finally:
         os.close(fd)
     sys.stdout.buffer.write(out)
 else:
-    data = b''
+    data = bytearray()
     while len(data) < count:
         chunk = sys.stdin.buffer.read(count - len(data))
         if not chunk:
             break
-        data += chunk
+        data.extend(chunk)
     if len(data) != count:
         sys.exit(1)
     dirfd, name = parent(True)
@@ -117,8 +117,9 @@ else:
     try:
         try:
             written = 0
+            view = memoryview(data)
             while written < len(data):
-                written += os.write(fd, data[written:])
+                written += os.write(fd, view[written:])
             os.fsync(fd)
         finally:
             os.close(fd)

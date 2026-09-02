@@ -116,8 +116,17 @@ Scope {
   property string rowHint: ""
   property Item tooltipTarget: null
   property string tooltipText: ""
+  // Provider approvals belong to one live process and are never serialized.
+  property string pendingApprovalId: ""
+  property string pendingApprovalUid: ""
+  property var pendingApprovalBackup: null
+  property string cancelledParseUid: ""
+  property bool safeModeActive: true
+  property int modeGeneration: 0
+  property bool modeRefreshPending: false
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
+  readonly property string pluginRoot: homeDir + "/.config/omarchy/plugins/dc.q"
   readonly property string statePath: Model.stateFile(homeDir, Quickshell.env("XDG_STATE_HOME"))
   readonly property int count: items.length
   readonly property int openCount: Model.activeCount(root.items)
@@ -211,18 +220,30 @@ Scope {
 
   // Auto-hide, with every reason to stay open checked in one place.
   function considerHiding() {
-    if (root.pinned || root.addDialogOpen || root.reactivateDialogOpen || root.surfaceHovered || root.dragOverSurface || root.dragOutActive || root.resizing)
+    if (root.pinned || root.addDialogOpen || root.reactivateDialogOpen
+        || root.pendingApprovalId !== "" || root.surfaceHovered
+        || root.dragOverSurface || root.dragOutActive || root.resizing)
       return
     root.opened = false
   }
 
   // --------------------------------------------------------------- content
 
+  function mergeItems(existing, incoming) {
+    var merged = Model.merge(existing, incoming)
+    var activeUid = root.parseUid
+    var active = root.itemByUid(activeUid)
+    if (!Model.keepsLiveParse(merged.items, activeUid,
+                              active ? active.parseStartedAt : 0))
+      root.cancelParse(activeUid)
+    return merged
+  }
+
   function addEntries(entries) {
     var incoming = Model.itemsFromDrop(entries, Date.now())
     if (!incoming.length)
       return 0
-    var merged = Model.merge(root.items, incoming)
+    var merged = root.mergeItems(root.items, incoming)
     root.setItems(merged.items)
     root.save()
     root.kickParse()
@@ -296,7 +317,7 @@ Scope {
     var item = Model.makeManualItem(title, description, priority, Date.now())
     if (!item)
       return 0
-    var merged = Model.merge(root.items, [item])
+    var merged = root.mergeItems(root.items, [item])
     root.setItems(merged.items)
     root.save()
     root.closeDialog()
@@ -348,6 +369,7 @@ Scope {
   function completeUid(uid) {
     root.hideTooltip()
     var current = root.itemByUid(uid)
+    root.cancelParse(uid)
     if (current && current.status === "done") {
       root.setItems(Model.markUndone(root.items, uid))
       root.say("Undone")
@@ -361,10 +383,60 @@ Scope {
 
   function trashUid(uid) {
     root.hideTooltip()
+    root.cancelParse(uid)
     root.setItems(Model.trashItem(root.items, uid))
     root.rowHint = ""
     root.save()
     root.say("Removed")
+  }
+
+  function approveUid(uid) {
+    root.answerApproval(uid, "allow")
+  }
+
+  function denyApprovalUid(uid) {
+    root.answerApproval(uid, "deny")
+  }
+
+  function cancelParse(uid) {
+    if (uid === "" || uid !== root.parseUid || root.cancelledParseUid === uid)
+      return
+    root.cancelledParseUid = uid
+    if (uid === root.pendingApprovalUid)
+      root.answerApproval(uid, "deny", true)
+    else if (parseProc.running)
+      parseProc.write('{"cancel":true}\n')
+    if (parseProc.running)
+      parseProc.signal(15)
+  }
+
+  function answerApproval(uid, decision, cancelRun) {
+    root.hideTooltip()
+    if (!parseProc.running || uid !== root.pendingApprovalUid
+        || root.pendingApprovalId === "")
+      return
+    var response = {
+      id: root.pendingApprovalId,
+      decision: decision === "allow" ? "allow" : "deny"
+    }
+    if (cancelRun === true)
+      response.cancel = true
+    parseProc.write(JSON.stringify(response) + "\n")
+    var backup = root.pendingApprovalBackup
+    root.setItems(root.items.map(function (item) {
+      if (item.uid !== uid)
+        return item
+      var next = backup ? Model.copyItem(backup) : Model.copyItem(item)
+      next.status = "pending"
+      next.approvalRequired = false
+      next.approvalAgent = ""
+      return next
+    }))
+    root.pendingApprovalId = ""
+    root.pendingApprovalUid = ""
+    root.pendingApprovalBackup = null
+    root.rowHint = ""
+    root.say(decision === "allow" ? "Allowed once" : "Denied")
   }
 
   function trashAllDone() {
@@ -385,6 +457,14 @@ Scope {
     root.setItems(Model.sortActiveByPriority(root.items))
     root.save()
     root.say("Active tasks sorted by priority")
+  }
+
+  function clearQueue() {
+    root.cancelParse(root.parseUid)
+    root.setItems([])
+    root.rowHint = ""
+    root.hideTooltip()
+    root.save()
   }
 
   function reorder(from, to) {
@@ -411,23 +491,26 @@ Scope {
   function pasteClipboard() {
     if (pasteProc.running)
       return
-    pasteProc.command = [root.pluginBin + "omarchy-q-clipboard"]
+    pasteProc.command = ["timeout", "--signal=TERM", "--kill-after=1s", "5s",
+                         root.pluginBin + "omarchy-q-clipboard"]
     pasteProc.running = true
   }
 
-  function applyClipboard(raw) {
+  function applyClipboard(raw, exitCode) {
     var text = ""
     var html = ""
+    var unavailable = Number(exitCode) !== 0
     try {
       var parsed = JSON.parse(String(raw || ""))
       text = parsed && parsed.text ? String(parsed.text) : ""
       html = parsed && parsed.html ? String(parsed.html) : ""
+      unavailable = unavailable || !!(parsed && parsed.error)
     } catch (e) {
       text = String(raw || "")
     }
     var entries = Model.entriesFromClipboard(text, html)
     if (!entries.length) {
-      root.say("Clipboard empty")
+      root.say(unavailable ? "Clipboard unavailable or too large" : "Clipboard empty")
       return 0
     }
     return root.addEntries(entries)
@@ -444,6 +527,84 @@ Scope {
     id: flashTimer
     interval: 1800
     onTriggered: root.flash = ""
+  }
+
+  function refreshAgentMode() {
+    root.safeModeActive = true
+    root.modeGeneration++
+    modeRefreshTimer.restart()
+  }
+
+  function runAgentModeCheck() {
+    if (modeProc.running) {
+      root.modeRefreshPending = true
+      return
+    }
+    root.modeRefreshPending = false
+    modeProc.generation = root.modeGeneration
+    modeProc.command = ["timeout", "2", root.pluginBin + "omarchy-q-mode"]
+    modeProc.running = true
+  }
+
+  Timer {
+    id: modeRefreshTimer
+    interval: 120
+    onTriggered: root.runAgentModeCheck()
+  }
+
+  Process {
+    id: modeProc
+    property int generation: 0
+    stdout: StdioCollector {
+      id: modeOut
+      waitForEnd: true
+    }
+    onExited: function (exitCode) {
+      if (modeProc.generation === root.modeGeneration) {
+        var fields = String(modeOut.text || "").trim().split("\t")
+        root.safeModeActive = !(Number(exitCode) === 0 && fields.length === 2
+                                && /^(claude|codex|grok)$/.test(fields[0])
+                                && fields[1] === "unrestricted")
+      }
+      if (root.modeRefreshPending || modeProc.generation !== root.modeGeneration)
+        Qt.callLater(function() { root.runAgentModeCheck() })
+    }
+  }
+
+  FileView {
+    path: root.homeDir + "/.config/omarchy/defaults/agent"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.refreshAgentMode()
+    onLoadFailed: root.refreshAgentMode()
+  }
+
+  FileView {
+    path: root.pluginRoot + "/agent/providers/claude/command.sh"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.refreshAgentMode()
+    onLoadFailed: root.refreshAgentMode()
+  }
+
+  FileView {
+    path: root.pluginRoot + "/agent/providers/codex/command.sh"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.refreshAgentMode()
+    onLoadFailed: root.refreshAgentMode()
+  }
+
+  FileView {
+    path: root.pluginRoot + "/agent/providers/grok/command.sh"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.refreshAgentMode()
+    onLoadFailed: root.refreshAgentMode()
   }
 
   // ----------------------------------------------------- persistence + stat
@@ -473,7 +634,7 @@ Scope {
   function restore(text) {
     var earlyItems = root.items.slice()
     var state = Model.deserialize(text)
-    var merged = Model.merge(state.items, earlyItems)
+    var merged = root.mergeItems(state.items, earlyItems)
     root.setItems(merged.items)
     root.pinned = state.pinned
     root.reveal = state.reveal
@@ -497,13 +658,11 @@ Scope {
   // can be renamed underneath it. A refused read prints nothing, which
   // deserialize answers with an empty shelf; a refused write exits non-zero
   // and changes nothing. See the helper for the full reasoning.
-  readonly property int stateReadLimit: 262144   // 256 KiB; 500 items is ~40 KB
-
   function loadState() {
     if (!root.statePath)
       return
     loadProc.command = ["timeout", "2", "python3", root.pluginBin + "omarchy-q-state",
-                        "read", root.statePath, String(root.stateReadLimit)]
+                        "read", root.statePath, String(Model.MAX_STATE_BYTES)]
     loadProc.running = true
   }
 
@@ -525,15 +684,25 @@ Scope {
   Process {
     id: saveProc
     property string payload: ""
+    property int retries: 0
     stdinEnabled: true
     onStarted: {
       write(payload)
       payload = ""
     }
-    onExited: {
-      if (root.savePending) {
+    onExited: function (exitCode) {
+      var retry = Number(exitCode) !== 0 && saveProc.retries < 1
+      if (Number(exitCode) === 0)
+        saveProc.retries = 0
+      else if (retry)
+        saveProc.retries++
+      else {
+        saveProc.retries = 0
+        root.say("Could not save queue")
+      }
+      if (root.savePending || retry) {
         root.savePending = false
-        root.save()
+        Qt.callLater(function() { root.save() })
       }
     }
   }
@@ -553,12 +722,7 @@ Scope {
     return null
   }
 
-  function kickParse() {
-    if (parseProc.running)
-      return
-    var item = root.nextPending()
-    if (!item)
-      return
+  function startParse(item) {
     var started = Date.now()
     root.parseUid = item.uid
     root.setItems(root.items.map(function (entry) {
@@ -568,14 +732,83 @@ Scope {
       copy.parseStartedAt = started
       return copy
     }))
-    parseProc.command = ["timeout", "70", root.pluginBin + "omarchy-q-parse", item.link]
+    parseProc.command = [root.pluginBin + "omarchy-q-parse", item.link]
     parseProc.running = true
+  }
+
+  function kickParse() {
+    if (parseProc.running)
+      return
+    var item = root.nextPending()
+    if (!item)
+      return
+    root.startParse(item)
+  }
+
+  function handleParserControl(line) {
+    var prefix = "Q_APPROVAL\t"
+    var raw = String(line || "")
+    if (raw.indexOf(prefix) !== 0 || root.parseUid === ""
+        || root.pendingApprovalId !== "")
+      return
+    var request = null
+    try {
+      request = JSON.parse(raw.slice(prefix.length))
+    } catch (error) {
+      return
+    }
+    var id = String(request.id || "")
+    var provider = Model.normalizeAgent(request.provider)
+    if (!/^[0-9a-f]{32}$/.test(id) || provider === "")
+      return
+    if (root.parseUid === root.cancelledParseUid)
+      return
+    var current = root.itemByUid(root.parseUid)
+    if (!current || current.status !== "pending")
+      return
+    var action = String(request.action || "Permission requested")
+    var reason = String(request.reason || "")
+    var detail = String(request.detail || "")
+    if (action.length > 128 || reason.length > 1024 || detail.length > 4096)
+      return
+    var description = action
+    if (reason !== "")
+      description += ": " + reason
+    if (detail !== "")
+      description += (reason !== "" ? " — " : ": ") + detail
+    root.pendingApprovalId = id
+    root.pendingApprovalUid = current.uid
+    root.pendingApprovalBackup = Model.copyItem(current)
+    root.setItems(root.items.map(function (item) {
+      if (item.uid !== current.uid)
+        return item
+      var next = Model.copyItem(item)
+      next.status = "approval"
+      next.description = description.slice(0, Model.MAX_DESCRIPTION)
+      next.approvalRequired = true
+      next.approvalAgent = provider
+      next.approvalAction = action
+      next.approvalReason = reason
+      next.approvalDetail = detail
+      return next
+    }))
+    root.show()
+    root.say(provider.charAt(0).toUpperCase() + provider.slice(1) + " needs permission")
   }
 
   function applyParseOutput(text, code) {
     var uid = root.parseUid
+    var cancelled = uid !== "" && uid === root.cancelledParseUid
     var now = Date.now()
     root.parseUid = ""
+    root.cancelledParseUid = ""
+    root.pendingApprovalId = ""
+    root.pendingApprovalUid = ""
+    root.pendingApprovalBackup = null
+    if (cancelled) {
+      root.kickParse()
+      return
+    }
     var parsed = Model.parseAgentOutput(text)
     var reason = parsed ? "" : (code === 0 ? "The default agent did not return usable JSON." : "The default agent could not process this reference.")
     var finished = null
@@ -599,14 +832,18 @@ Scope {
       id: pasteOut
       waitForEnd: true
     }
-    onExited: root.applyClipboard(pasteOut.text)
+    onExited: function (exitCode) { root.applyClipboard(pasteOut.text, exitCode) }
   }
 
   Process {
     id: parseProc
+    stdinEnabled: true
     stdout: StdioCollector {
       id: parseOut
       waitForEnd: true
+    }
+    stderr: SplitParser {
+      onRead: function (line) { root.handleParserControl(line) }
     }
     onExited: function (exitCode) { root.applyParseOutput(parseOut.text, exitCode) }
   }
@@ -617,6 +854,7 @@ Scope {
     // makes them itself, descriptor by descriptor, on the first save.
     root.loadState()
     root.pickScreen()
+    root.refreshAgentMode()
   }
 
   // ------------------------------------------------------------------- IPC
@@ -715,10 +953,7 @@ Scope {
     }
     function count(): string { return String(root.items.length) }
     function clear(): string {
-      root.setItems([])
-      root.rowHint = ""
-      root.hideTooltip()
-      root.save()
+      root.clearQueue()
       return "0"
     }
 
@@ -804,27 +1039,52 @@ Scope {
   }
 
   function entriesFromDrop(drop) {
-    var entries = []
-    var seen = {}
+    var direct = []
+    var uriList = []
+    var browserUrl = []
+    var plain = []
+    var html = []
+    var otherText = []
+    var seenDirect = {}
+    var seenUri = {}
+    var seenBrowser = {}
+    var seenPlain = {}
+    var seenHtml = {}
+    var seenOther = {}
     if (drop.hasUrls) {
       for (var i = 0; i < drop.urls.length; i++)
-        root.appendDropEntry(entries, seen, drop.urls[i])
+        root.appendDropEntry(direct, seenDirect, drop.urls[i])
     }
     if (drop.hasText && String(drop.text).trim())
-      root.appendDropEntry(entries, seen, drop.text)
+      root.appendDropEntry(plain, seenPlain, drop.text)
     if (drop.hasHtml && String(drop.html).trim())
-      root.appendDropEntry(entries, seen, drop.html)
-    var moz = root.dropString(drop, "text/x-moz-url")
-    if (moz)
-      root.appendDropEntry(entries, seen, moz)
+      root.appendDropEntry(html, seenHtml, drop.html)
     var formats = drop.formats || []
     for (var f = 0; f < formats.length; f++) {
       var mime = String(formats[f])
       if (!root.dropMimeCanContainEntries(mime))
         continue
-      root.appendDropEntry(entries, seen, root.dropString(drop, mime))
+      var type = mime.toLowerCase()
+      if (type === "text/plain" || type === "text/html")
+        continue
+      if (type.indexOf("uri-list") !== -1 || type === "x-special/gnome-copied-files")
+        root.appendDropEntry(uriList, seenUri, root.dropString(drop, mime))
+      else if (type.indexOf("url") !== -1)
+        root.appendDropEntry(browserUrl, seenBrowser, root.dropString(drop, mime))
+      else if (type.indexOf("text/") === 0)
+        root.appendDropEntry(otherText, seenOther, root.dropString(drop, mime))
     }
-    return Model.preferReferences(entries)
+    var references = Model.preferredDropReferences([
+      { entries: direct, multiple: true },
+      { entries: uriList, multiple: true },
+      { entries: browserUrl, multiple: false },
+      { entries: plain, multiple: true },
+      { entries: html, multiple: false },
+      { entries: otherText, multiple: false }
+    ])
+    if (references.length)
+      return references
+    return plain.length ? [plain[0]] : (otherText.length ? [otherText[0]] : [])
   }
 
   function uidsFromArgument(argument) {
@@ -1464,6 +1724,12 @@ Scope {
           status: modelData.status || "ready"
           kind: modelData.kind || "link"
           icon: modelData.icon || ""
+          safeModeLimited: modelData.safeModeLimited === true
+          approvalRequired: modelData.approvalRequired === true
+          approvalAgent: modelData.approvalAgent || ""
+          approvalAction: modelData.approvalAction || ""
+          approvalReason: modelData.approvalReason || ""
+          approvalDetail: modelData.approvalDetail || ""
 
           onOpenRequested: {
             if (kind === "text" && link === "")
@@ -1473,6 +1739,8 @@ Scope {
           }
           onCompleteRequested: root.completeUid(uid)
           onTrashRequested: root.trashUid(uid)
+          onApprovalGranted: root.approveUid(uid)
+          onApprovalDenied: root.denyApprovalUid(uid)
           onReorderRequested: function (from, to) { root.reorder(from, to) }
           onActionHintChanged: root.rowHint = actionHint
           onTooltipShow: function (text) { root.showTooltip(rowDelegate, text) }
@@ -1533,7 +1801,8 @@ Scope {
         id: hint
         x: card.pad + Style.spacing.sm
         y: card.height - card.pad - height
-        width: card.width - card.pad * 2 - Style.spacing.sm
+        width: Math.max(0, (safeModeBadge.visible ? safeModeBadge.x - Style.spacing.sm
+                                                    : card.width - card.pad) - x)
         horizontalAlignment: Text.AlignLeft
         // Carries file names inside its flash messages, so same rule as the
         // row labels.
@@ -1552,6 +1821,41 @@ Scope {
         color: root.flash !== "" ? root.accent : root.muted
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
+      }
+
+      Rectangle {
+        id: safeModeBadge
+        visible: root.safeModeActive
+        x: card.width - card.pad - width
+        y: card.height - card.pad - height
+        width: safeModeLabel.implicitWidth + Style.spacing.md * 2
+        height: safeModeLabel.implicitHeight + Style.spacing.xxs * 2
+        radius: height / 2
+        color: safeModeHover.hovered ? Util.alpha(root.accent, 0.14)
+                                         : Util.alpha(root.foreground, 0.06)
+        border.width: Math.max(1, Style.space(1))
+        border.color: Util.alpha(safeModeHover.hovered ? root.accent : root.foreground, 0.28)
+
+        Text {
+          id: safeModeLabel
+          anchors.centerIn: parent
+          text: "Safe mode"
+          textFormat: Text.PlainText
+          color: safeModeHover.hovered ? root.accent : root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        HoverHandler {
+          id: safeModeHover
+          cursorShape: Qt.WhatsThisCursor
+          onHoveredChanged: {
+            if (hovered)
+              root.showTooltip(safeModeBadge, "While safe mode is active, agents may return less complete results.")
+            else
+              root.hideTooltip(safeModeBadge)
+          }
+        }
       }
 
     }

@@ -8,8 +8,6 @@ import sys
 
 
 MAX_DESCRIPTION = 200
-
-
 def compact(value, limit):
     text = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", " ", str(value or ""))
     text = re.sub(r"\s+", " ", text).strip()
@@ -26,15 +24,16 @@ def notice_for(reason, ro):
     agent = compact(parts[1], 24).capitalize() if len(parts) > 1 and parts[1] else "Agent"
     if reason.startswith("agent-missing"):
         if len(parts) > 1:
-            return f"{agent} nu este instalat." if ro else f"{agent} is not installed."
+            notice = f"{agent} nu este instalat." if ro else f"{agent} is not installed."
+            return notice
         return "Agentul implicit nu este instalat." if ro else "The default agent is not installed."
     if reason == "agent-unset":
         return "Nu este setat niciun agent implicit." if ro else "No default agent is configured."
     if reason == "agent-selector-failed":
         return "Selectarea agentului implicit a eșuat." if ro else "Default-agent selection failed."
     if reason.startswith("agent-unsupported:"):
-        return (f"{agent} nu oferă încă o rulare sigură fără unelte." if ro
-                else f"{agent} does not yet offer a safe tool-free run.")
+        return (f"{agent} nu poate rula fără unelte verificabile." if ro
+                else f"{agent} cannot run with a verifiable zero-tool boundary.")
     if reason.startswith("agent-no-result:"):
         return f"{agent} nu a returnat un rezultat." if ro else f"{agent} returned no result."
     if reason.startswith("agent-timeout:"):
@@ -42,6 +41,8 @@ def notice_for(reason, ro):
         return f"{agent} nu a răspuns în {seconds} s." if ro else f"{agent} did not answer within {seconds} s."
     if reason.startswith("reauth:"):
         return f"{agent} necesită reautentificare." if ro else f"{agent} needs reauthentication."
+    if reason.startswith("permission-denied:"):
+        return "Permisiunea a fost refuzată." if ro else "Permission denied."
     if reason.startswith("agent-failed:"):
         return f"{agent} a eșuat." if ro else f"{agent} failed."
     return "Referința nu a putut fi procesată." if ro else "The reference could not be processed."
@@ -55,12 +56,18 @@ def with_notice(summary, notice):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: omarchy-q-fallback REASON")
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: omarchy-q-fallback REASON AGENT")
+    reason, selected_agent = sys.argv[1:]
     context = json.load(sys.stdin)
-    notice = notice_for(sys.argv[1], is_romanian())
+    ro = is_romanian()
+    notice = notice_for(reason, ro)
+    selected_agent = compact(selected_agent, 24).lower()
+    safe_mode = os.environ.get("Q_PROVIDER_MODE") != "unrestricted"
+    limited = safe_mode and (bool(context.get("safe_mode_limited"))
+                             or reason.startswith("agent-unsupported:"))
     summary = compact(context.get("summary") or context.get("error"), MAX_DESCRIPTION)
-    description = with_notice(summary, notice)
+    description = with_notice(notice, summary) if limited else with_notice(summary, notice)
     local = context.get("kind") in {"file", "folder", "unavailable-local", "unsupported-local"}
     print(json.dumps({
         "priority": "none",
@@ -69,7 +76,10 @@ def main():
         "description": description,
         "link": context.get("reference", ""),
         "icon": context.get("default_icon") or "global",
-        "failed": True,
+        "failed": not reason.startswith("permission-denied:"),
+        "safeModeLimited": limited,
+        "approvalRequired": False,
+        "approvalAgent": "",
     }, ensure_ascii=True))
 
 

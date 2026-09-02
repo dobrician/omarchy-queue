@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Small protocol clients that keep provider approval requests in-band."""
+
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+
+
+PREFIX = "Q_APPROVAL\t"
+PROVIDER_SECONDS = 90
+PROTOCOL_LINE_BYTES = 1024 * 1024
+PROTOCOL_TOTAL_BYTES = 16 * 1024 * 1024
+RESULT_BYTES = 1024 * 1024
+PRLIMIT = "/usr/bin/prlimit"
+PROVIDER_FILE_BYTES = 256 * 1024 * 1024
+APPROVAL_ACTION_CHARS = 128
+APPROVAL_REASON_CHARS = 1024
+APPROVAL_DETAIL_CHARS = 4096
+UNSAFE_APPROVAL_TEXT = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+RUN_CANCELLED = threading.Event()
+
+
+class ProviderCancelled(Exception):
+    pass
+
+
+def emit(stream, message):
+    data = (json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+    if len(data) > PROTOCOL_LINE_BYTES:
+        raise RuntimeError("provider request exceeded the protocol line limit")
+    stream.write(data)
+    stream.flush()
+
+
+def provider_timeout(_signum, _frame):
+    raise TimeoutError("provider response timed out")
+
+
+def provider_cancelled(_signum, _frame):
+    raise ProviderCancelled
+
+
+def approval_text(value, limit):
+    text = str(value or "")
+    if len(text) > limit or UNSAFE_APPROVAL_TEXT.search(text):
+        return None
+    return text
+
+
+def ask_ui(provider, action, reason="", detail=""):
+    if RUN_CANCELLED.is_set():
+        return False
+    action = approval_text(action, APPROVAL_ACTION_CHARS)
+    reason = approval_text(reason, APPROVAL_REASON_CHARS)
+    detail = approval_text(detail, APPROVAL_DETAIL_CHARS)
+    if action is None or reason is None or detail is None:
+        return False
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    request_id = secrets.token_hex(16)
+    public = {
+        "id": request_id,
+        "provider": provider,
+        "action": action or "Permission requested",
+        "reason": reason,
+        "detail": detail,
+    }
+    try:
+        sys.stderr.write(PREFIX + json.dumps(public, ensure_ascii=True,
+                                             separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+        for line in sys.stdin:
+            if len(line) > 4096:
+                continue
+            try:
+                decision = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(decision, dict):
+                continue
+            if decision.get("cancel") is True:
+                RUN_CANCELLED.set()
+                return False
+            if decision.get("id") == request_id and decision.get("decision") in {"allow", "deny"}:
+                return decision["decision"] == "allow"
+        return False
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, PROVIDER_SECONDS)
+
+
+def compact_json(value, limit=1200):
+    try:
+        text = json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def exact_json(value):
+    try:
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def tool_summary(tool, values):
+    values = values if isinstance(values, dict) else {}
+    reason = values.get("description") or values.get("reason") or ""
+    return str(tool or "Tool"), str(reason or ""), exact_json(values)
+
+
+class JsonLines:
+    def __init__(self, stream, provider):
+        self.stream = stream
+        self.provider = provider
+        self.total = 0
+
+    def read(self, required=True):
+        raw = self.stream.readline(PROTOCOL_LINE_BYTES + 1)
+        if not raw:
+            if required:
+                raise RuntimeError(f"{self.provider} protocol ended unexpectedly")
+            return None
+        self.total += len(raw)
+        if len(raw) > PROTOCOL_LINE_BYTES:
+            raise RuntimeError(f"{self.provider} protocol line exceeded 1 MiB")
+        if self.total > PROTOCOL_TOTAL_BYTES:
+            raise RuntimeError(f"{self.provider} protocol exceeded 16 MiB")
+        try:
+            message = json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise RuntimeError(f"{self.provider} returned invalid protocol JSON") from error
+        if not isinstance(message, dict):
+            raise RuntimeError(f"{self.provider} returned a non-object protocol message")
+        return message
+
+    def __iter__(self):
+        while True:
+            message = self.read(required=False)
+            if message is None:
+                return
+            yield message
+
+
+class BoundedText:
+    def __init__(self, provider):
+        self.provider = provider
+        self.parts = []
+        self.size = 0
+
+    def append(self, text):
+        size = len(text.encode("utf-8"))
+        if self.size + size > RESULT_BYTES:
+            raise RuntimeError(f"{self.provider} result exceeded 1 MiB")
+        self.parts.append(text)
+        self.size += size
+
+    def value(self):
+        return "".join(self.parts)
+
+
+def encode_result(provider, text):
+    data = text.encode("utf-8")
+    if len(data) > RESULT_BYTES:
+        raise RuntimeError(f"{provider} result exceeded 1 MiB")
+    return data
+
+
+def write_output(path, provider, text):
+    data = encode_result(provider, text)
+    with open(path, "wb") as target:
+        target.write(data)
+
+
+def provider_cwd():
+    path = os.environ.get("Q_PROVIDER_CWD", "")
+    if not path:
+        return os.getcwd()
+    if not os.path.isabs(path) or not os.path.isdir(path):
+        raise RuntimeError("provider working directory is unavailable")
+    return path
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+    for stream in (process.stdin, process.stdout):
+        if stream:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def spawn(command, error_file):
+    errors = open(error_file, "w", encoding="utf-8")
+    limited = [PRLIMIT, "--core=0", f"--fsize={PROVIDER_FILE_BYTES}", "--", *command]
+    try:
+        process = subprocess.Popen(limited, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors, cwd=provider_cwd(), bufsize=0)
+    except OSError:
+        errors.close()
+        raise
+    return process, errors
+
+
+def run_claude(command, prompt, mode, output_file, error_file):
+    process, errors = spawn(command, error_file)
+    messages = JsonLines(process.stdout, "claude")
+    result = None
+    denied_tools = set()
+    tool_succeeded = False
+    try:
+        emit(process.stdin, {
+            "type": "user",
+            "message": {"role": "user", "content": prompt},
+            "parent_tool_use_id": None,
+            "session_id": "",
+        })
+        for event in messages:
+            if event.get("type") == "control_request":
+                if result is not None:
+                    continue
+                request = event.get("request") or {}
+                request_id = event.get("request_id")
+                if not isinstance(request_id, str) or not request_id:
+                    continue
+                if request.get("subtype") != "can_use_tool":
+                    emit(process.stdin, {
+                        "type": "control_response",
+                        "response": {"subtype": "error", "request_id": request_id,
+                                     "error": "Unsupported control request"},
+                    })
+                    continue
+                original_input = request.get("input") if isinstance(request.get("input"), dict) else {}
+                tool_use_id = request.get("tool_use_id")
+                if not isinstance(tool_use_id, str) or not tool_use_id:
+                    emit(process.stdin, {
+                        "type": "control_response",
+                        "response": {"subtype": "error", "request_id": request_id,
+                                     "error": "Invalid tool request"},
+                    })
+                    continue
+                tool_name = request.get("tool_name")
+                action, reason, detail = tool_summary(
+                    request.get("display_name") or tool_name, original_input)
+                reason = request.get("description") or reason
+                allowed = (mode == "unrestricted"
+                           or ask_ui("claude", action, reason, detail))
+                answer = {"behavior": "deny", "message": "Denied in Q.",
+                          "toolUseID": tool_use_id,
+                          "decisionClassification": "user_reject"}
+                if allowed:
+                    answer = {"behavior": "allow", "updatedInput": original_input,
+                              "toolUseID": tool_use_id,
+                              "decisionClassification": "user_temporary"}
+                else:
+                    denied_tools.add(tool_use_id)
+                emit(process.stdin, {
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": request_id,
+                        "response": answer,
+                    },
+                })
+            elif event.get("type") == "user":
+                message = event.get("message") if isinstance(event.get("message"), dict) else {}
+                content = message.get("content") if isinstance(message.get("content"), list) else []
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    tool_use_id = block.get("tool_use_id")
+                    if tool_use_id not in denied_tools and block.get("is_error") is not True:
+                        tool_succeeded = True
+                    denied_tools.discard(tool_use_id)
+            elif event.get("type") == "result":
+                result = event
+                # Claude keeps a stream-json session open until its input
+                # ends. Close stdin so the process exits now instead of
+                # waiting for Q's deadline.
+                process.stdin.close()
+        return_code = process.wait()
+        if result is not None:
+            write_output(output_file, "claude", json.dumps(
+                result, ensure_ascii=True, separators=(",", ":")))
+        return 10 if return_code == 0 and tool_succeeded else return_code
+    finally:
+        stop(process)
+        errors.close()
+
+
+class JsonRpc:
+    def __init__(self, command, error_file, provider, mode):
+        self.process, self.errors = spawn(command, error_file)
+        self.messages = JsonLines(self.process.stdout, provider)
+        self.provider = provider
+        self.mode = mode
+        self.next_id = 1
+        self.agent_message = ""
+        self.session_id = None
+        self.user_denied = False
+        self.denied_items = set()
+        self.tool_succeeded = False
+        self.thread_id = None
+        self.turn_id = None
+
+    def close(self):
+        stop(self.process)
+        self.errors.close()
+
+    def send(self, message):
+        if self.provider == "codex":
+            message = {key: value for key, value in message.items() if key != "jsonrpc"}
+        emit(self.process.stdin, message)
+
+    def notify(self, method, params=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        self.send(message)
+
+    def request(self, method, params):
+        request_id = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        while True:
+            message = self.read()
+            if message.get("id") == request_id and ("result" in message or "error" in message):
+                if "error" in message:
+                    raise RuntimeError(compact_json(message["error"]))
+                return message.get("result") or {}
+            self.handle(message)
+
+    def read(self):
+        return self.messages.read()
+
+    def handle(self, message):
+        if "method" in message and "id" in message:
+            if self.provider == "codex":
+                self.handle_codex_approval(message)
+            else:
+                self.handle_grok_approval(message)
+            return
+        if self.provider == "codex" and message.get("method") == "item/completed":
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            if params.get("threadId") != self.thread_id or params.get("turnId") != self.turn_id:
+                return
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                encode_result("codex", item["text"])
+                self.agent_message = item["text"]
+            tool_type = item.get("type")
+            completed = item.get("status") == "completed"
+            denied = item.get("id") in self.denied_items
+            if not denied and tool_type in {"webSearch", "imageView"}:
+                self.tool_succeeded = True
+            elif (not denied and tool_type == "commandExecution"
+                  and completed and item.get("exitCode") == 0):
+                self.tool_succeeded = True
+            elif (not denied
+                  and tool_type in {"mcpToolCall", "dynamicToolCall", "collabAgentToolCall"}
+                  and completed and item.get("error") is None
+                  and item.get("success") is not False):
+                self.tool_succeeded = True
+            if completed or item.get("status") in {"failed", "declined", "interrupted"}:
+                self.denied_items.discard(item.get("id"))
+        if self.provider == "grok" and message.get("method") == "session/update":
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            update = params.get("update") if isinstance(params.get("update"), dict) else {}
+            tool_id = update.get("toolCallId") or update.get("tool_call_id")
+            if (params.get("sessionId") == self.session_id
+                    and update.get("sessionUpdate") in {"tool_call", "tool_call_update"}
+                    and isinstance(tool_id, str) and tool_id):
+                if update.get("status") == "completed":
+                    if tool_id not in self.denied_items:
+                        self.tool_succeeded = True
+                if update.get("status") in {"completed", "failed"}:
+                    self.denied_items.discard(tool_id)
+
+    def handle_codex_approval(self, message):
+        method = message.get("method")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        request_id = message.get("id")
+        item_id = params.get("itemId")
+        thread_id = params.get("threadId")
+        turn_id = params.get("turnId")
+        valid_item = (isinstance(item_id, str) and bool(item_id)
+                      and isinstance(thread_id, str) and bool(thread_id)
+                      and isinstance(turn_id, str) and bool(turn_id)
+                      and thread_id == self.thread_id and turn_id == self.turn_id)
+        if method == "item/commandExecution/requestApproval":
+            detail = params.get("command") or exact_json(params.get("commandActions"))
+            host = params.get("networkApprovalContext") or {}
+            if host.get("host"):
+                detail = f"{host.get('protocol', 'network')}://{host['host']} — {detail or ''}"
+            extra = params.get("additionalPermissions")
+            if extra:
+                detail = f"{detail or ''} — {exact_json(extra)}"
+            action = "Terminal input" if params.get("kind") == "writeStdin" else "Command"
+            allowed = (valid_item and (self.mode == "unrestricted" or
+                       ask_ui("codex", action, params.get("reason") or "", detail or "")))
+            if valid_item:
+                self.user_denied = self.user_denied or not allowed
+                if not allowed:
+                    self.denied_items.add(item_id)
+            available = params.get("availableDecisions")
+            if allowed:
+                decision = "accept"
+            elif not isinstance(available, list) or "decline" in available:
+                decision = "decline"
+            else:
+                decision = "cancel"
+            result = {"decision": decision}
+        elif method == "item/fileChange/requestApproval":
+            allowed = (valid_item and (self.mode == "unrestricted" or
+                       ask_ui("codex", "File change", params.get("reason") or "",
+                              params.get("grantRoot") or "")))
+            if valid_item:
+                self.user_denied = self.user_denied or not allowed
+                if not allowed:
+                    self.denied_items.add(item_id)
+            result = {"decision": "accept" if allowed else "decline"}
+        elif method == "item/permissions/requestApproval":
+            requested = params.get("permissions")
+            requested = requested if isinstance(requested, dict) else {}
+            allowed = (valid_item and (self.mode == "unrestricted" or
+                       ask_ui("codex", "Permissions", params.get("reason") or "",
+                              exact_json(requested))))
+            if valid_item:
+                self.user_denied = self.user_denied or not allowed
+                if not allowed:
+                    self.denied_items.add(item_id)
+            result = {"permissions": requested if allowed else {}, "scope": "turn"}
+        else:
+            self.send({"jsonrpc": "2.0", "id": request_id,
+                       "error": {"code": -32601, "message": "Unsupported request"}})
+            return
+        self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+    def handle_grok_approval(self, message):
+        request_id = message.get("id")
+        if message.get("method") != "session/request_permission":
+            self.send({"jsonrpc": "2.0", "id": request_id,
+                       "error": {"code": -32601, "message": "Unsupported request"}})
+            return
+        params = message.get("params") or {}
+        if self.session_id is None or params.get("sessionId") != self.session_id:
+            self.send({"jsonrpc": "2.0", "id": request_id,
+                       "result": {"outcome": {"outcome": "cancelled"}}})
+            return
+        tool_call = params.get("toolCall") or params.get("tool_call") or {}
+        if not isinstance(tool_call.get("toolCallId") or tool_call.get("tool_call_id"), str):
+            self.send({"jsonrpc": "2.0", "id": request_id,
+                       "result": {"outcome": {"outcome": "cancelled"}}})
+            return
+        name = tool_call.get("name") or tool_call.get("title")
+        detail = (tool_call.get("rawInput") or tool_call.get("raw_input")
+                  or tool_call.get("input") or {})
+        action, reason, summary = tool_summary(tool_call.get("title") or name, detail)
+        allowed = (self.mode == "unrestricted"
+                   or ask_ui("grok", action, reason, summary))
+        options = params.get("options") if isinstance(params.get("options"), list) else []
+        wanted = "allow_once" if allowed else "reject_once"
+        option = next((entry for entry in options if entry.get("kind") == wanted), None)
+        if option is None:
+            self.send({"jsonrpc": "2.0", "id": request_id,
+                       "result": {"outcome": {"outcome": "cancelled"}}})
+            return
+        if not allowed:
+            tool_id = tool_call.get("toolCallId") or tool_call.get("tool_call_id")
+            self.denied_items.add(tool_id)
+        self.send({"jsonrpc": "2.0", "id": request_id,
+                   "result": {"outcome": {"outcome": "selected",
+                                           "optionId": option.get("optionId")}}})
+
+
+def run_codex(command, prompt, schema, policy, mode, output_file, error_file):
+    rpc = JsonRpc(command, error_file, "codex", mode)
+    cwd = provider_cwd()
+    try:
+        rpc.request("initialize", {
+            "clientInfo": {"name": "q", "title": "Q(ueue)", "version": "1"},
+            "capabilities": {"experimentalApi": True},
+        })
+        rpc.notify("initialized")
+        unrestricted = mode == "unrestricted"
+        approval_policy = "never" if unrestricted else "on-request"
+        sandbox = "danger-full-access" if unrestricted else "read-only"
+        thread_result = rpc.request("thread/start", {
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": "user",
+            "sandbox": sandbox,
+            "ephemeral": True,
+            "developerInstructions": policy,
+        })
+        thread = thread_result.get("thread") or {}
+        thread_id = thread.get("id") or thread_result.get("threadId")
+        if not thread_id:
+            raise RuntimeError("codex did not create a thread")
+        rpc.thread_id = thread_id
+        turn_result = rpc.request("turn/start", {
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": prompt}],
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": "user",
+            "sandboxPolicy": ({"type": "dangerFullAccess"} if unrestricted
+                              else {"type": "readOnly", "networkAccess": False}),
+            "outputSchema": schema,
+        })
+        turn = turn_result.get("turn") if isinstance(turn_result.get("turn"), dict) else {}
+        rpc.turn_id = turn.get("id") or turn_result.get("turnId")
+        if not rpc.turn_id:
+            raise RuntimeError("codex did not create a turn")
+        completed = False
+        while not completed:
+            message = rpc.read()
+            rpc.handle(message)
+            if message.get("method") == "turn/completed":
+                turn = (message.get("params") or {}).get("turn") or {}
+                completed = turn.get("status") == "completed"
+                if not completed:
+                    if rpc.user_denied and turn.get("status") == "interrupted":
+                        return 20
+                    raise RuntimeError(compact_json(turn.get("error") or turn.get("status")))
+        if not rpc.agent_message:
+            raise RuntimeError("codex returned no agent message")
+        write_output(output_file, "codex", rpc.agent_message)
+        return 10 if rpc.tool_succeeded else 0
+    finally:
+        rpc.close()
+
+
+def run_grok(command, prompt, schema, policy, mode, output_file, error_file):
+    rpc = JsonRpc(command, error_file, "grok", mode)
+    result = BoundedText("grok")
+    cwd = provider_cwd()
+    try:
+        initialized = rpc.request("initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+        })
+        auth_methods = initialized.get("authMethods") or []
+        if any(entry.get("id") == "cached_token" for entry in auth_methods):
+            rpc.request("authenticate", {"methodId": "cached_token", "_meta": {"headless": True}})
+        session = rpc.request("session/new", {
+            "cwd": cwd,
+            "mcpServers": [],
+            "_meta": {"systemPromptOverride": policy, "autoMode": False,
+                      "yoloMode": mode == "unrestricted"},
+        })
+        session_id = session.get("sessionId")
+        if not session_id:
+            raise RuntimeError("grok did not create a session")
+        rpc.session_id = session_id
+        request_id = rpc.next_id
+        rpc.next_id += 1
+        full_prompt = prompt + "\n\nReturn only JSON matching this schema:\n" + compact_json(schema, 12000)
+        rpc.send({"jsonrpc": "2.0", "id": request_id, "method": "session/prompt",
+                  "params": {"sessionId": session_id,
+                             "prompt": [{"type": "text", "text": full_prompt}]}})
+        while True:
+            message = rpc.read()
+            if message.get("id") == request_id and ("result" in message or "error" in message):
+                if "error" in message:
+                    raise RuntimeError(compact_json(message["error"]))
+                break
+            if message.get("method") == "session/update":
+                update = (message.get("params") or {}).get("update") or {}
+                if update.get("sessionUpdate") == "agent_message_chunk":
+                    content = update.get("content") or {}
+                    if isinstance(content.get("text"), str):
+                        result.append(content["text"])
+            rpc.handle(message)
+        if not result.value():
+            raise RuntimeError("grok returned no agent message")
+        write_output(output_file, "grok", result.value())
+        return 10 if rpc.tool_succeeded else 0
+    finally:
+        rpc.close()
+
+
+def main():
+    if len(sys.argv) < 8 or sys.argv[6] != "--":
+        raise SystemExit("usage: omarchy-q-provider PROVIDER PROMPT OUTPUT ERROR SCHEMA -- COMMAND...")
+    provider, prompt_file, output_file, error_file, schema_file = sys.argv[1:6]
+    command = sys.argv[7:]
+    if provider not in {"claude", "codex", "grok"} or not command:
+        raise SystemExit(2)
+    with open(prompt_file, "r", encoding="utf-8") as source:
+        prompt = source.read()
+    with open(schema_file, "r", encoding="utf-8") as source:
+        schema = json.load(source)
+    policy = os.environ.get("Q_AGENT_POLICY", "")
+    mode = "unrestricted" if os.environ.get("Q_PROVIDER_MODE") == "unrestricted" else "safe"
+    signal.signal(signal.SIGTERM, provider_cancelled)
+    signal.signal(signal.SIGINT, provider_cancelled)
+    signal.signal(signal.SIGALRM, provider_timeout)
+    signal.setitimer(signal.ITIMER_REAL, PROVIDER_SECONDS)
+    if provider == "claude":
+        return run_claude(command, prompt, mode, output_file, error_file)
+    if provider == "codex":
+        return run_codex(command, prompt, schema, policy, mode,
+                        output_file, error_file)
+    return run_grok(command, prompt, schema, policy, mode,
+                    output_file, error_file)
+
+
+def record_failure(error):
+    message = f"omarchy-q-provider: {error}\n"
+    try:
+        with open(sys.argv[4], "a", encoding="utf-8") as target:
+            target.write(message)
+    except (IndexError, OSError):
+        sys.stderr.write(message)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ProviderCancelled:
+        raise SystemExit(130)
+    except TimeoutError as error:
+        record_failure(error)
+        raise SystemExit(124)
+    except (OSError, RuntimeError, ValueError) as error:
+        record_failure(error)
+        raise SystemExit(1)

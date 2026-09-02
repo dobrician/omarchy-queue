@@ -20,10 +20,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 
 MAX_TEXT_BYTES = 32 * 1024
+MAX_APPROVED_TEXT_BYTES = 96 * 1024
 MAX_WEB_BYTES = 256 * 1024
 MAX_WEB_TEXT = 24 * 1024
 MAX_ENTRIES = 200
@@ -108,6 +110,8 @@ def observation(reference, kind, **values):
         "content": "",
         "default_icon": "global",
         "error": "",
+        "safe_mode_limited": False,
+        "limitation": "",
     }
     result.update(values)
     return result
@@ -160,6 +164,7 @@ def folder_details(fd):
         return (
             "Folder gol" if RO else "Empty folder",
             "Nu conține fișiere sau subfoldere." if RO else "Contains no files or subfolders.",
+            False,
         )
     if RO:
         amount = f"cel puțin {count}" if truncated else str(count)
@@ -184,7 +189,89 @@ def folder_details(fd):
     samples = sorted(filter(None, visible), key=str.casefold)[:MAX_SAMPLES]
     if samples:
         summary += f" {sample_label} " + ", ".join(compact(name, 28) for name in samples) + "."
-    return title, compact(summary, 200)
+    return title, compact(summary, 200), True
+
+
+def expanded_folder_content(fd):
+    paths = []
+    previews = []
+    remaining = MAX_TEXT_BYTES
+    truncated = False
+
+    def walk(directory_fd, prefix, depth):
+        nonlocal remaining, truncated
+        if depth > 3 or len(paths) >= 128:
+            truncated = True
+            return
+        room = 128 - len(paths)
+        names = []
+        try:
+            with os.scandir(directory_fd) as iterator:
+                for entry in iterator:
+                    if entry.name.startswith("."):
+                        continue
+                    names.append(entry.name)
+                    if len(names) > room:
+                        truncated = True
+                        break
+        except OSError:
+            return
+        for name in sorted(names[:room], key=str.casefold):
+            label = f"{prefix}{clean_text(name, 100)}"
+            try:
+                entry_info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            is_directory = stat.S_ISDIR(entry_info.st_mode)
+            is_file = stat.S_ISREG(entry_info.st_mode)
+            paths.append(label + ("/" if is_directory else ""))
+            if is_directory and depth < 3:
+                try:
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+                        | os.O_NOFOLLOW | os.O_DIRECTORY,
+                        dir_fd=directory_fd,
+                    )
+                except OSError:
+                    continue
+                try:
+                    walk(child_fd, label + "/", depth + 1)
+                finally:
+                    os.close(child_fd)
+            elif is_directory:
+                truncated = True
+            elif is_file and len(previews) < MAX_SAMPLES and remaining > 0:
+                lower = name.lower()
+                extension = os.path.splitext(lower)[1]
+                if (lower in SENSITIVE_NAMES or extension in SENSITIVE_SUFFIXES
+                        or extension not in TEXT_EXTENSIONS):
+                    continue
+                file_fd = -1
+                try:
+                    file_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    info = os.fstat(file_fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                        continue
+                    text = readable_text(file_fd, name, info.st_size, min(remaining, 8192))
+                except OSError:
+                    continue
+                finally:
+                    if file_fd >= 0:
+                        os.close(file_fd)
+                if text:
+                    previews.append(f"[{label}]\n{text}")
+                    remaining -= len(text)
+
+    walk(fd, "", 1)
+    if not paths:
+        return ""
+    tree = "Folder tree" + (" (truncated)" if truncated else "") + ":\n" + "\n".join(paths)
+    return tree + ("\n\nText previews:\n" + "\n\n".join(previews) if previews else "")
 
 
 def probe_media(fd, extension, size):
@@ -249,7 +336,7 @@ def probe_media(fd, extension, size):
     return ", ".join(parts) + ".", bool(video)
 
 
-def archive_listing(fd, size):
+def archive_listing(fd, size, include_text=False):
     if size < 22:
         return ""
     try:
@@ -283,14 +370,55 @@ def archive_listing(fd, size):
             offset = next_offset
     except (OSError, struct.error):
         return ""
-    visible = [name for name in names if name and not name.startswith(".")]
+    def visible_name(value):
+        parts = [part for part in value.replace("\\", "/").split("/") if part]
+        if not parts or any(part.startswith(".") for part in parts):
+            return False
+        basename = parts[-1].lower()
+        return basename not in SENSITIVE_NAMES and os.path.splitext(basename)[1] not in SENSITIVE_SUFFIXES
+
+    visible = [name for name in names if visible_name(name)]
     if not visible:
         return "Archive contains no visible entries."
     suffix = " (listing truncated)" if total_entries > len(names) else ""
-    return "Archive entries" + suffix + ": " + ", ".join(visible)
+    listing = "Archive entries" + suffix + ": " + ", ".join(visible)
+    if not include_text:
+        return listing
+    previews = []
+    remaining = MAX_TEXT_BYTES
+    try:
+        with os.fdopen(os.dup(fd), "rb") as source, zipfile.ZipFile(source) as archive:
+            for info in archive.infolist():
+                name = info.filename.rsplit("/", 1)[-1]
+                lower = name.lower()
+                extension = os.path.splitext(lower)[1]
+                if (not name or info.is_dir() or info.flag_bits & 1
+                        or not visible_name(info.filename)
+                        or lower in SENSITIVE_NAMES or extension in SENSITIVE_SUFFIXES
+                        or extension not in TEXT_EXTENSIONS or info.file_size > 1024 * 1024
+                        or info.compress_size > 1024 * 1024
+                        or info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}):
+                    continue
+                with archive.open(info, "r") as entry:
+                    raw = entry.read(min(remaining, 8192) + 1)
+                if len(raw) > min(remaining, 8192) or b"\x00" in raw:
+                    continue
+                decoded = raw.decode("utf-8", "replace")
+                printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in decoded)
+                if decoded and printable / len(decoded) < 0.85:
+                    continue
+                text = clean_text(decoded, min(remaining, 8192))
+                if text:
+                    previews.append(f"[{clean_text(info.filename, 120)}]\n{text}")
+                    remaining -= len(text)
+                if remaining <= 0 or len(previews) >= MAX_SAMPLES:
+                    break
+    except (OSError, RuntimeError, zipfile.BadZipFile):
+        return listing
+    return listing + ("\n\nText previews:\n" + "\n\n".join(previews) if previews else "")
 
 
-def readable_text(fd, name, size):
+def readable_text(fd, name, size, limit=MAX_TEXT_BYTES):
     lower = name.lower()
     extension = os.path.splitext(lower)[1]
     if lower in SENSITIVE_NAMES or extension in SENSITIVE_SUFFIXES or name.startswith("."):
@@ -298,36 +426,52 @@ def readable_text(fd, name, size):
     if extension not in TEXT_EXTENSIONS or size > 8 * 1024 * 1024:
         return ""
     os.lseek(fd, 0, os.SEEK_SET)
-    raw = os.read(fd, MAX_TEXT_BYTES + 1)[:MAX_TEXT_BYTES]
+    raw = os.read(fd, limit + 1)[:limit]
     if b"\x00" in raw:
         return ""
     decoded = raw.decode("utf-8", "replace")
     printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in decoded)
     if decoded and printable / len(decoded) < 0.85:
         return ""
-    return clean_text(decoded, MAX_TEXT_BYTES)
+    return clean_text(decoded, limit)
 
 
-def acquire_local(reference, path):
+def acquire_local(reference, path, expanded=True):
     name = os.path.basename(path.rstrip(os.sep)) or os.sep
     try:
         fd = open_without_symlinks(path)
     except OSError as error:
         message = "Calea nu poate fi citită fără a urma legături simbolice." if RO else "The path cannot be read without following symbolic links."
-        return observation(reference, "unavailable-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file", error=error.__class__.__name__)
+        return observation(reference, "unavailable-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file", error=error.__class__.__name__, safe_mode_limited=True, limitation="local-path-refused")
     try:
         info = os.fstat(fd)
         if stat.S_ISDIR(info.st_mode):
             try:
-                title, summary = folder_details(fd)
+                title, summary, has_entries = folder_details(fd)
             except OSError:
                 title = "Folder inaccesibil" if RO else "Folder unavailable"
                 summary = "Folderul nu a putut fi citit." if RO else "The folder could not be read."
-            return observation(reference, "folder", id=compact(name, 32), title_hint=title, summary=summary, default_icon="folder")
+                has_entries = False
+            content = expanded_folder_content(fd) if expanded else ""
+            limitation = "folder-sample" if has_entries else ""
+            return observation(
+                reference,
+                "folder",
+                id=compact(name, 32),
+                title_hint=title,
+                summary=summary,
+                content=content,
+                default_icon="folder",
+                safe_mode_limited=False,
+                limitation=limitation,
+            )
         if not stat.S_ISREG(info.st_mode):
             message = "Tipul special de fișier nu este citit." if RO else "Special file types are not read."
-            return observation(reference, "unsupported-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file")
+            return observation(reference, "unsupported-local", id=compact(name, 32), title_hint=compact(name, 70), summary=message, default_icon="file", safe_mode_limited=True, limitation="special-file-refused")
         extension = os.path.splitext(name)[1]
+        sensitive_file = (name.lower() in SENSITIVE_NAMES
+                          or extension.lower() in SENSITIVE_SUFFIXES
+                          or name.startswith("."))
         extension_label = extension.lstrip(".").upper()
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         default_icon = "document-text" if extension.lower() in TEXT_EXTENSIONS else "file"
@@ -340,11 +484,15 @@ def acquire_local(reference, path):
                 summary, is_video = media
                 title = "Fișier video" if RO and is_video else "Video file" if is_video else title
                 default_icon = "video-frame-play-horizontal" if is_video else "music-note"
+            limitation = "media-metadata-only"
         elif extension.lower() == ".zip":
-            content = archive_listing(fd, info.st_size)
+            content = archive_listing(fd, info.st_size, include_text=expanded)
             default_icon = "zip-file"
+            limitation = "archive-listing-only"
         else:
-            content = readable_text(fd, name, info.st_size)
+            text_limit = MAX_APPROVED_TEXT_BYTES if expanded else MAX_TEXT_BYTES
+            content = readable_text(fd, name, info.st_size, text_limit)
+            limitation = "file-metadata-only" if not content else ("text-sample" if info.st_size > text_limit else "")
         return observation(
             reference,
             "file",
@@ -353,6 +501,8 @@ def acquire_local(reference, path):
             summary=compact(summary, 200),
             content=content,
             default_icon=default_icon,
+            safe_mode_limited=sensitive_file,
+            limitation=limitation,
         )
     finally:
         os.close(fd)
@@ -548,10 +698,11 @@ def acquire_web(reference):
                 continue
             if status in {401, 403}:
                 message = "Pagina necesită autentificare." if RO else "The page requires authentication."
-                return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=f"http-{status}")
+                return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=f"http-{status}", safe_mode_limited=False, limitation="authenticated-web-page")
             if status < 200 or status >= 300:
                 raise ValueError(f"HTTP {status}")
             title, description, content = web_text(headers, body)
+            thin_page = len(content) < 160 and not description
             return observation(
                 reference,
                 "web",
@@ -561,13 +712,15 @@ def acquire_web(reference):
                 summary=description,
                 content=content,
                 default_icon="global",
+                safe_mode_limited=thin_page,
+                limitation="thin-web-page" if thin_page else "",
             )
     except (OSError, ValueError, PermissionError) as error:
         message = "Pagina nu a putut fi citită în siguranță." if RO else "The page could not be fetched safely."
-        return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=compact(str(error), 120))
+        return observation(reference, "web", host=host, id=compact(host, 32), title_hint=compact(host, 70), summary=message, default_icon="global", error=compact(str(error), 120), safe_mode_limited=True, limitation="safe-web-fetch-failed")
 
 
-def acquire(reference):
+def acquire(reference, expanded=True):
     if not reference or len(reference) > 4096:
         raise ValueError("invalid reference length")
     if any(ord(ch) < 32 for ch in reference):
@@ -577,15 +730,15 @@ def acquire(reference):
     if scheme in {"javascript", "vbscript", "data"}:
         raise ValueError("unsafe reference scheme")
     if reference.startswith("/"):
-        return acquire_local(reference, reference)
+        return acquire_local(reference, reference, expanded)
     if scheme == "file" and parts.netloc.lower() in {"", "localhost"}:
-        return acquire_local(reference, unquote(parts.path))
+        return acquire_local(reference, unquote(parts.path), expanded)
     if scheme in {"http", "https"}:
         return acquire_web(reference)
     if scheme:
         label = compact(parts.path.rsplit("/", 1)[-1] or parts.netloc or scheme, 70)
         icon = "letter" if scheme == "mailto" else "global"
-        return observation(reference, "uri", id="", title_hint=label, summary=f"{scheme} URI", default_icon=icon)
+        return observation(reference, "uri", id="", title_hint=label, summary=f"{scheme} URI", default_icon=icon, safe_mode_limited=True, limitation="uri-not-opened")
     raise ValueError("reference must be a URI or absolute path")
 
 

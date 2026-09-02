@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Report the effective approval mode of Q's currently selected provider.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+agent=""
+if command -v omarchy-default-agent >/dev/null 2>&1; then
+  agent=$(omarchy-default-agent 2>/dev/null || true)
+fi
+agent="${agent,,}"
+case "$agent" in
+  claude|codex|grok) ;;
+  *) printf 'none\tsafe\n'; exit 0 ;;
+esac
+
+source "$ROOT/agent/providers.sh"
+local_mode=safe
+if load_provider_command "$agent"; then
+  local_mode=$(provider_command_mode "$agent")
+fi
+[[ $local_mode == unrestricted ]] || local_mode=safe
+printf '%s\t%s\n' "$agent" "$local_mode"

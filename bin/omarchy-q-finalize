@@ -14,29 +14,37 @@ function compact(value, limit) {
 }
 
 function main() {
-  if (process.argv.length !== 5)
-    throw new Error("usage: omarchy-q-finalize CONTEXT ALLOWED_ICONS AGENT_OUTPUT")
+  if (process.argv.length !== 6 && process.argv.length !== 7)
+    throw new Error("usage: omarchy-q-finalize CONTEXT ALLOWED_ICONS AGENT_OUTPUT AGENT [safe|approved]")
 
   const context = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))
   const allowed = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
     .map(Model.normalizeIcon)
     .filter(Boolean)
   const parsed = Model.parseAgentOutput(fs.readFileSync(process.argv[4], "utf8")) || {}
+  const agent = String(process.argv[5] || "").toLowerCase()
+  const approved = process.argv[6] === "approved"
+  const limited = context.safe_mode_limited === true && !approved
   const proposedIcon = Model.normalizeIcon(parsed.icon)
   const defaultIcon = Model.normalizeIcon(context.default_icon)
   const icon = allowed.includes(proposedIcon)
     ? proposedIcon
     : (allowed.includes(defaultIcon) ? defaultIcon : (allowed[0] || "global"))
   const local = ["file", "folder", "unavailable-local", "unsupported-local"].includes(context.kind)
+  let rawDescription = compact(parsed.description || context.summary || context.error, 200)
 
-  process.stdout.write(JSON.stringify({
+  const result = {
     priority: Model.normalizePriority(parsed.priority),
     id: compact(local ? context.id : parsed.id, 32),
     title: compact(parsed.title || context.title_hint || context.id || context.host, 70),
-    description: compact(parsed.description || context.summary || context.error, 200),
+    description: rawDescription,
     link: context.reference,
-    icon
-  }))
+    icon,
+    safeModeLimited: limited,
+    approvalRequired: false,
+    approvalAgent: ""
+  }
+  process.stdout.write(JSON.stringify(result))
 }
 
 try {

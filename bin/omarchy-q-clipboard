@@ -1,18 +1,110 @@
-#!/usr/bin/env bash
-# Print the clipboard as JSON: {"text":"...","html":"..."}.
-set -euo pipefail
-python3 - <<'PY'
-import json, subprocess
+#!/usr/bin/env python3
+"""Return a small, time-bounded clipboard observation for Q."""
+
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+
+MIME_LIMIT = 64 * 1024
+OUTPUT_LIMIT = 128 * 1024
+READ_SIZE = 8 * 1024
+READ_TIMEOUT = 1.5
+
+
+def stop(process):
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+
 
 def grab(mime):
     try:
-        out = subprocess.check_output(
+        process = subprocess.Popen(
             ["wl-paste", "--no-newline", "--type", mime],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
-        return out.decode("utf-8", "replace")
-    except Exception:
-        return ""
+    except OSError:
+        return "", "unavailable"
 
-print(json.dumps({"text": grab("text"), "html": grab("text/html")}))
-PY
+    deadline = time.monotonic() + READ_TIMEOUT
+    chunks = []
+    size = 0
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "", "timeout"
+            if not selector.select(remaining):
+                return "", "timeout"
+            chunk = os.read(process.stdout.fileno(), min(READ_SIZE, MIME_LIMIT - size + 1))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MIME_LIMIT:
+                return "", "too-large"
+            chunks.append(chunk)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "", "timeout"
+        try:
+            return_code = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return "", "timeout"
+        if return_code != 0:
+            return "", ""
+        return b"".join(chunks).decode("utf-8", "replace"), ""
+    finally:
+        selector.close()
+        if process.stdout:
+            process.stdout.close()
+        stop(process)
+
+
+def encode_payload(text, html, errors):
+    error = "unavailable-or-too-large" if not text and not html and any(errors) else ""
+
+    def encode(current_text, current_html, current_error):
+        return json.dumps(
+            {"text": current_text, "html": current_html, "error": current_error},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    payload = encode(text, html, error)
+    if len(payload) > OUTPUT_LIMIT:
+        html = ""
+        error = "unavailable-or-too-large" if not text else error
+        payload = encode(text, html, error)
+    if len(payload) > OUTPUT_LIMIT:
+        text = ""
+        error = "unavailable-or-too-large"
+        payload = encode(text, html, error)
+    return payload
+
+
+def main():
+    text, text_error = grab("text")
+    html, html_error = grab("text/html")
+    sys.stdout.buffer.write(encode_payload(text, html, (text_error, html_error)))
+
+
+if __name__ == "__main__":
+    main()

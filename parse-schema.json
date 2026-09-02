@@ -5,6 +5,7 @@
   "properties": {
     "priority": {
       "type": "string",
+      "description": "Preserve and directly map an explicit source priority. Otherwise infer high only from immediate urgency, never merely from assignment.",
       "enum": ["high", "medium", "low", "none"]
     },
     "id": {

@@ -34,12 +34,16 @@ Rectangle {
   property bool active: false
   property bool activeBackground: true
   property bool danger: false
+  property bool filled: false
+  property color fillColor: button.danger ? Color.urgent : button.accent
+  property color fillForeground: "#ffffff"
   // When false the parent draws a popup outside the panel; we still expose
   // `tooltip` and `hovered` so it can.
   property bool embedTooltip: true
 
   readonly property bool hovered: hover.hovered
   readonly property color iconColor: {
+    if (button.filled) return button.fillForeground
     if (hover.hovered) return button.danger ? Color.urgent : button.accent
     if (button.active) return button.accent
     return button.muted
@@ -51,10 +55,12 @@ Rectangle {
   implicitHeight: Style.space(26)
   z: hover.hovered ? 100 : 0
   radius: Style.cornerRadius
-  color: hover.hovered ? Util.alpha(button.danger ? Color.urgent : button.accent, 0.16)
-                       : (button.active && button.activeBackground
-                          ? Util.alpha(button.accent, 0.12)
-                          : "transparent")
+  color: button.filled
+         ? Util.alpha(button.fillColor, hover.hovered ? 1 : 0.82)
+         : (hover.hovered ? Util.alpha(button.danger ? Color.urgent : button.accent, 0.16)
+                          : (button.active && button.activeBackground
+                             ? Util.alpha(button.accent, 0.12)
+                             : "transparent"))
 
   Behavior on color { ColorAnimation { duration: 90 } }
 

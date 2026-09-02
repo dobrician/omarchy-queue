@@ -12,6 +12,7 @@ deliberately open-ended.
 
 Drop or paste a reference and Q(ueue) turns it into a compact card with a
 title, short summary, priority, and matching icon. Plain text stays a note.
+Clipboard reads have strict time and size limits.
 
 Cards can be completed, reopened, removed, sorted by priority, and reordered by
 dragging. Active and completed cards remain in separate sections. The panel can
@@ -21,10 +22,10 @@ rest of the desktop.
 ## Requirements
 
 - Omarchy with the Quattro shell and plugin support
-- for AI-polished reference summaries, Claude as the configured default agent
+- Claude, Codex, or Grok as the configured default agent
 - Node.js, Python 3, `gio`, and `wl-paste`
-- optional: `ffprobe` adds duration, dimensions, and codec metadata to local
-  audio/video cards when Bubblewrap is available to isolate the probe
+- optional: `ffprobe` with Bubblewrap adds duration, dimensions, and codec
+  metadata to local audio and video cards
 
 Q(ueue) does not install packages or change system configuration.
 
@@ -61,24 +62,29 @@ same dialog to edit it.
 
 ## Reference parsing
 
-Q(ueue) acquires a small, bounded observation before invoking the agent. Local
-paths are opened without following symlinks; folders are sampled only at the
-top level; ZIP archives are listed without extraction. Public pages are fetched
-over HTTPS with private-address, redirect, response-size, and timeout limits.
-Private pages are not authenticated, and special URI schemes are never opened
-by the parser.
+Q(ueue) inspects the dropped reference before invoking the agent. Local paths
+are opened component by component without following symlinks. Folder trees,
+text samples, ZIP listings and eligible ZIP text previews are bounded; archives
+are never extracted. Hidden files, common credential names, keys and special
+file types are not read. Public HTTPS pages have private-address, redirect,
+content-type, response-size and timeout limits.
 
-Claude receives that observation plus a small allowed-icon catalog, with no
-callable tools. Safe mode turns off user and project skills, hooks, MCP,
-subagents, and session persistence; administrator-managed policy remains
-authoritative. The parser—not the model—keeps the original link and local
-basename. Grok and Codex currently use the deterministic card fallback because
-their CLIs do not yet provide an equally verifiable tool-free mode.
+Safe mode is the default. Q invokes the selected agent with its normal
+environment and configuration, including the MCP servers, plugins, skills and
+model settings chosen by the user. Q neither replaces that configuration nor
+adds its own tools. The bounded observation, original reference, local basename,
+field limits and icon allowlist stay outside model control.
 
-Up to 32 KiB from supported local text files may be included in the observation
-sent to Claude. Hidden files, common credential filenames, and unsupported
-binary formats remain metadata-only. Requests use the user's Claude account
-and service retention policy; Q(ueue) does not persist a local Claude session.
+Q never pre-approves tools. When a limited web observation needs one more read,
+the agent may select a suitable tool, skill, or MCP server from the user's normal
+provider configuration. The provider's native permission request is shown on
+the card with the exact action and reason. Allow grants that action once; Deny
+keeps the bounded limited result. The same provider run pauses and resumes,
+and Q never creates a persistent permission or approval rule. A site login or
+HTTP authentication challenge is page state, not an agent permission request,
+so Q reports it instead of showing a meaningless approval button.
+
+Requests use the configured agent account and its service retention policy.
 Q(ueue) rejects `javascript:`, `vbscript:`, and `data:` references and has no
 telemetry.
 
@@ -105,8 +111,7 @@ omarchy plugin remove dc.q
 ```
 
 Removal leaves the user's queue state in `~/.local/state/omarchy/q.json` so a
-later reinstall can pick it up. Older releases may also have left an unused
-`~/.local/state/omarchy/q-agent/` directory; current versions never read it.
+later reinstall can pick it up.
 
 ## Settings
 
@@ -126,6 +131,10 @@ Q(ueue) remembers these settings in `~/.local/state/omarchy/q.json`:
 node --test tests/model.test.js
 omarchy-plugin-validate .
 ```
+
+Agent instructions live in `agent/policy.json`. Shared provider setup lives in
+`agent/providers.sh`; the editable commands are in
+`agent/providers/{claude,codex,grok}/command.sh`.
 
 The panel behavior is adapted from
 [sridhar.shelf](https://github.com/srikat/omarchy-shelf), licensed under MIT.

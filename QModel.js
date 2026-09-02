@@ -5,11 +5,13 @@ var MAX_ITEMS = 500
 var MAX_TITLE = 70
 var MAX_DESCRIPTION = 200
 var MAX_PATH = 4096
+var MAX_STATE_BYTES = 16 * 1024 * 1024
 var MAX_SCREEN = 64
 var MAX_ICON_SLUG = 80
 var EDGES = ["right", "left"]
 var REVEALS = ["hover", "click"]
 var PRIORITIES = ["none", "low", "medium", "high"]
+var AGENTS = ["claude", "codex", "grok"]
 
 // Priority is a semantic that has to read the same in every theme, so the
 // three live levels use fixed hues; "none" stays theme-derived in the UI.
@@ -21,7 +23,7 @@ function priorityColor(value) {
 var DEFAULT_WIDTH = 380
 var MIN_WIDTH = 280
 var MAX_WIDTH = 720
-var STATUSES = ["ready", "pending", "failed", "done"]
+var STATUSES = ["ready", "pending", "approval", "failed", "done"]
 
 function str(value) {
   return String(value === undefined || value === null ? "" : value)
@@ -36,8 +38,26 @@ function collapseSpace(text) {
   return str(text).replace(/\s+/g, " ").trim()
 }
 
+function stripSafeModePrefix(text) {
+  return collapseSpace(text).replace(/^(?:Safe mode|Mod sigur)\s*:\s*/i, "")
+}
+
 function newUid(now) {
-  return String(now || Date.now()) + "-" + Math.floor(Math.random() * 1e9).toString(36)
+  var value = Number(now)
+  var stamp = isFinite(value) && value >= 0 && value <= 9007199254740991
+            ? Math.floor(value) : Date.now()
+  return String(stamp) + "-" + Math.floor(Math.random() * 1e9).toString(36)
+}
+
+function restoredUid(value, addedAt, seen) {
+  var uid = typeof value === "string" ? value : ""
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(uid) || seen["uid:" + uid]) {
+    do {
+      uid = newUid(addedAt)
+    } while (seen["uid:" + uid])
+  }
+  seen["uid:" + uid] = true
+  return uid
 }
 
 function uriScheme(text) {
@@ -59,6 +79,21 @@ function fileUriFromPath(path) {
   }).join("/")
 }
 
+function canonicalLocalFileUri(value) {
+  var match = String(value || "").match(/^file:(?:\/\/([^/]*))?(\/.*)$/i)
+  if (!match)
+    return ""
+  var host = String(match[1] || "").toLowerCase()
+  if (host && host !== "localhost")
+    return String(value)
+  var parts = match[2].split("/")
+  for (var i = 0; i < parts.length; i++) {
+    try { parts[i] = decodeURIComponent(parts[i]) } catch (e) {}
+    parts[i] = encodeURIComponent(parts[i])
+  }
+  return "file://" + parts.join("/")
+}
+
 // Q accepts external references, not only web URLs. Registered URI schemes
 // stay intact, while absolute paths use one canonical file:// representation.
 // Script-bearing pseudo-URIs are deliberately not handed to gio or an agent.
@@ -68,8 +103,11 @@ function normalizeReference(text) {
     return ""
   if (value.charAt(0) === "/")
     return fileUriFromPath(value)
-  if (!uriScheme(value) || blockedReferenceScheme(value))
+  var scheme = uriScheme(value)
+  if (!scheme || blockedReferenceScheme(value))
     return ""
+  if (scheme === "file")
+    return canonicalLocalFileUri(value)
   return value
 }
 
@@ -117,6 +155,11 @@ function normalizePriority(value) {
   if (PRIORITIES.indexOf(text) === -1)
     return "none"
   return text
+}
+
+function normalizeAgent(value) {
+  var text = str(value).trim().toLowerCase()
+  return AGENTS.indexOf(text) === -1 ? "" : text
 }
 
 function normalizeReveal(value) {
@@ -197,6 +240,9 @@ function makeLinkItem(url, titleHint, addedAt) {
     link: truncate(link, MAX_PATH),
     priority: "none",
     icon: defaultIcon("link", link),
+    safeModeLimited: false,
+    approvalRequired: false,
+    approvalAgent: "",
     addedAt: addedAt ? addedAt : 0
   }
 }
@@ -213,6 +259,9 @@ function makeTextItem(text, addedAt) {
     link: "",
     priority: "none",
     icon: defaultIcon("text", ""),
+    safeModeLimited: false,
+    approvalRequired: false,
+    approvalAgent: "",
     addedAt: addedAt ? addedAt : 0
   }
 }
@@ -376,6 +425,28 @@ function preferReferences(entries) {
   return withReference.length ? withReference : list
 }
 
+function referencesFromEntries(entries) {
+  return itemsFromDrop(entries, 0).filter(function (item) {
+    return item.kind === "link" && item.link
+  }).map(function (item) {
+    return item.link
+  })
+}
+
+// A drag source may advertise one payload through several MIME carriers.
+// The first carrier with references owns the gesture; later carriers are
+// alternate encodings, not additional queue items.
+function preferredDropReferences(groups) {
+  var list = Array.isArray(groups) ? groups : []
+  for (var i = 0; i < list.length; i++) {
+    var group = list[i] || {}
+    var references = referencesFromEntries(group.entries || [])
+    if (references.length)
+      return group.multiple === false ? references.slice(0, 1) : references
+  }
+  return []
+}
+
 function itemsFromDrop(entries, addedAt) {
   var seen = {}
   var items = []
@@ -441,7 +512,9 @@ function merge(existing, incoming) {
     if (have[key] !== undefined) {
       var existingIndex = have[key]
       if (existingIndex < list.length && item.link &&
-          (list[existingIndex].status === "failed" || /^file:\/\//i.test(item.link))) {
+          (list[existingIndex].status === "failed"
+           || list[existingIndex].safeModeLimited === true
+           || /^file:\/\//i.test(item.link))) {
         var retry = copyItem(item)
         retry.uid = list[existingIndex].uid
         retry.addedAt = list[existingIndex].addedAt
@@ -459,6 +532,20 @@ function merge(existing, incoming) {
     added: fresh.length,
     retried: retried
   }
+}
+
+function keepsLiveParse(items, uid, startedAt) {
+  var stamp = Number(startedAt)
+  if (!uid)
+    return true
+  if (!isFinite(stamp) || stamp <= 0)
+    return false
+  var list = Array.isArray(items) ? items : []
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].uid === uid && Number(list[i].parseStartedAt) === stamp)
+      return true
+  }
+  return false
 }
 
 function formatParseMs(ms) {
@@ -483,6 +570,9 @@ function applyParse(item, parsed, reason, nowMs) {
     link: item.link || "",
     priority: item.priority || "none",
     icon: catalogIcon(item.icon, item.kind, item.link),
+    safeModeLimited: false,
+    approvalRequired: false,
+    approvalAgent: "",
     addedAt: item.addedAt || 0,
     parseStartedAt: 0,
     parseMs: started && isFinite(now) ? Math.max(0, now - started) : (item.parseMs || 0)
@@ -498,7 +588,7 @@ function applyParse(item, parsed, reason, nowMs) {
   if (parsed.title)
     next.title = truncate(stripTicketPrefix(parsed.title, next.ticketId), MAX_TITLE)
   if (parsed.description)
-    next.description = truncate(collapseSpace(parsed.description), MAX_DESCRIPTION)
+    next.description = truncate(stripSafeModePrefix(parsed.description), MAX_DESCRIPTION)
   next.priority = normalizePriority(parsed.priority)
   if (parsed.icon)
     next.icon = catalogIcon(parsed.icon, next.kind, next.link) || next.icon
@@ -510,7 +600,13 @@ function applyParse(item, parsed, reason, nowMs) {
     next.ticketId = truncate(collapseSpace(hostLabel(next.link)), 32)
     next.title = truncate(stripTicketPrefix(next.title, next.ticketId), MAX_TITLE)
   }
-  next.status = item.status === "done" ? "done" : (parsed.failed ? "failed" : "ready")
+  // Approval state is accepted only from the live provider protocol in QML,
+  // never from model-authored card JSON.
+  next.safeModeLimited = parsed.safeModeLimited === true
+  next.approvalAgent = ""
+  next.approvalRequired = false
+  next.status = item.status === "done" ? "done"
+              : (parsed.failed ? "failed" : "ready")
   if (!next.title)
     next.title = truncate(hostLabel(next.link), MAX_TITLE)
   return next
@@ -549,6 +645,13 @@ function parseAgentOutput(text) {
     return extractJsonObject(obj.result)
   if (looksLikeItem(obj.result))
     return obj.result
+  var structured = obj.structuredOutput !== undefined
+    ? obj.structuredOutput
+    : obj.structured_output
+  if (typeof structured === "string")
+    return extractJsonObject(structured)
+  if (looksLikeItem(structured))
+    return structured
   return null
 }
 
@@ -663,6 +766,8 @@ function markDone(items, uid) {
     return list
   var copy = copyItem(list[index])
   copy.status = "done"
+  copy.approvalRequired = false
+  copy.approvalAgent = ""
   list.splice(index, 1)
   list.splice(activeCount(list), 0, copy)
   return list
@@ -972,6 +1077,7 @@ function serialize(items, pinned, reveal, edge, handle, screen, width) {
       link: item.link || "",
       priority: normalizePriority(item.priority),
       icon: catalogIcon(item.icon, item.kind, item.link),
+      safeModeLimited: item.safeModeLimited === true,
       addedAt: item.addedAt || 0,
       parseMs: typeof item.parseMs === "number" && isFinite(item.parseMs) ? Math.max(0, Math.round(item.parseMs)) : 0
     }
@@ -1000,25 +1106,43 @@ function deserialize(text) {
   }
   var list = parsed && Array.isArray(parsed.items) ? parsed.items : []
   var items = []
+  var seenLinks = {}
+  var seenUids = {}
   for (var i = 0; i < list.length && items.length < MAX_ITEMS; i++) {
     var entry = list[i] || {}
     var link = typeof entry.link === "string" ? normalizeReference(entry.link) : ""
+    if (link && seenLinks["link:" + link])
+      continue
     var ticketId = truncate(collapseSpace(entry.ticketId || entry.id), 32)
     if (/^file:\/\//i.test(link))
       ticketId = truncate(collapseSpace(hostLabel(link)), 32)
     var title = stripTicketPrefix(entry.title, ticketId)
     if (!title && !link)
       continue
+    if (link)
+      seenLinks["link:" + link] = true
+    var restoredStatus = normalizeStatus(entry.status)
+    // An approval request may survive in the inert state file, but an
+    // authorization never does. Re-run the safe pass after a shell restart so
+    // the current reference and provider have to earn a fresh request.
+    if (restoredStatus === "approval")
+      restoredStatus = "pending"
+    var rawDescription = collapseSpace(entry.description)
+    var hadLegacySafePrefix = /^(?:Safe mode|Mod sigur)\s*:/i.test(rawDescription)
     items.push({
-      uid: entry.uid ? String(entry.uid) : newUid(entry.addedAt),
+      uid: restoredUid(entry.uid, entry.addedAt, seenUids),
       kind: link ? "link" : "text",
-      status: normalizeStatus(entry.status),
+      status: restoredStatus,
       ticketId: ticketId,
       title: truncate(title || hostLabel(link), MAX_TITLE),
-      description: truncate(collapseSpace(entry.description), MAX_DESCRIPTION),
+      description: truncate(stripSafeModePrefix(rawDescription), MAX_DESCRIPTION),
       link: truncate(link, MAX_PATH),
       priority: normalizePriority(entry.priority),
       icon: catalogIcon(entry.icon, link ? "link" : "text", link),
+      safeModeLimited: entry.safeModeLimited === true
+                       && !(hadLegacySafePrefix && restoredStatus === "ready"),
+      approvalRequired: false,
+      approvalAgent: "",
       addedAt: typeof entry.addedAt === "number" && isFinite(entry.addedAt) ? entry.addedAt : 0,
       parseStartedAt: 0,
       parseMs: typeof entry.parseMs === "number" && isFinite(entry.parseMs) ? Math.max(0, Math.round(entry.parseMs)) : 0
@@ -1047,19 +1171,23 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     MAX_TITLE: MAX_TITLE,
     MAX_DESCRIPTION: MAX_DESCRIPTION,
+    MAX_STATE_BYTES: MAX_STATE_BYTES,
     DEFAULT_WIDTH: DEFAULT_WIDTH,
     MIN_WIDTH: MIN_WIDTH,
     MAX_WIDTH: MAX_WIDTH,
     MAX_ICON_SLUG: MAX_ICON_SLUG,
     itemsFromDrop: itemsFromDrop,
     preferReferences: preferReferences,
+    preferredDropReferences: preferredDropReferences,
     makeManualItem: makeManualItem,
     merge: merge,
+    keepsLiveParse: keepsLiveParse,
     applyParse: applyParse,
     parseAgentOutput: parseAgentOutput,
     formatParseMs: formatParseMs,
     displayTitle: displayTitle,
     stripTicketPrefix: stripTicketPrefix,
+    stripSafeModePrefix: stripSafeModePrefix,
     defaultIcon: defaultIcon,
     catalogIcon: catalogIcon,
     moveItem: moveItem,
@@ -1080,6 +1208,7 @@ if (typeof module !== "undefined" && module.exports) {
     serialize: serialize,
     deserialize: deserialize,
     normalizePriority: normalizePriority,
+    normalizeAgent: normalizeAgent,
     priorityColor: priorityColor,
     normalizeReveal: normalizeReveal,
     normalizeEdge: normalizeEdge,
