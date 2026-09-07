@@ -10,6 +10,8 @@ matters next and prioritize it in the edge panel. It works like a to-do list, bu
 also hold links, URIs, local files, folders, and notes. The workflow is
 deliberately open-ended.
 
+[Changelog](CHANGELOG.md)
+
 Drop or paste a reference and Q(ueue) turns it into a compact card with a
 title, short summary, priority, and matching icon. Plain text stays a note.
 Clipboard reads have strict time and size limits.
