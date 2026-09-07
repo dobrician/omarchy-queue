@@ -609,25 +609,52 @@ def https_get_once(url, deadline):
 
 
 class PageText(HTMLParser):
+    NON_CONTENT_TAGS = {"script", "style", "svg", "noscript", "template"}
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    }
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.depth = 0
+        self.suppressed_depth = 0
         self.in_title = False
         self.title = []
         self.title_size = 0
         self.description = ""
         self.text = []
         self.text_size = 0
+        self.primary_tags = []
+        self.saw_primary = False
+        self.primary_text = []
+        self.primary_text_size = 0
+
+    @staticmethod
+    def is_hidden(values):
+        style = values.get("style", "").casefold()
+        return ("hidden" in values or values.get("aria-hidden", "").strip().lower() == "true"
+                or bool(re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", style)))
+
+    @staticmethod
+    def is_primary(tag, values):
+        return tag in {"main", "article"} or values.get("role", "").strip().lower() == "main"
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
-        if tag in {"script", "style", "svg", "noscript", "template"}:
-            self.depth += 1
-        if self.depth:
+        values = {str(key).lower(): str(value or "") for key, value in attrs}
+        if self.suppressed_depth:
+            if tag not in self.VOID_TAGS:
+                self.suppressed_depth += 1
             return
+        if tag in self.NON_CONTENT_TAGS or self.is_hidden(values):
+            if tag not in self.VOID_TAGS:
+                self.suppressed_depth = 1
+            return
+        if self.is_primary(tag, values):
+            self.primary_tags.append(tag)
+            self.saw_primary = True
         if tag == "title":
             self.in_title = True
-        values = {str(key).lower(): str(value or "") for key, value in attrs}
         if tag == "meta" and values.get("content"):
             identity = (values.get("name") or values.get("property") or "").lower()
             if identity in {"description", "og:description", "twitter:description"} and not self.description:
@@ -639,13 +666,17 @@ class PageText(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in {"script", "style", "svg", "noscript", "template"} and self.depth:
-            self.depth -= 1
+        if self.suppressed_depth:
+            if tag not in self.VOID_TAGS:
+                self.suppressed_depth -= 1
+            return
+        if self.primary_tags and tag == self.primary_tags[-1]:
+            self.primary_tags.pop()
         if tag == "title":
             self.in_title = False
 
     def handle_data(self, data):
-        if self.depth:
+        if self.suppressed_depth:
             return
         value = data.strip()
         if not value:
@@ -658,6 +689,10 @@ class PageText(HTMLParser):
             fragment = value[:MAX_WEB_TEXT - self.text_size]
             self.text.append(fragment)
             self.text_size += len(fragment)
+        if self.primary_tags and self.primary_text_size < MAX_WEB_TEXT:
+            fragment = value[:MAX_WEB_TEXT - self.primary_text_size]
+            self.primary_text.append(fragment)
+            self.primary_text_size += len(fragment)
 
 
 def web_text(headers, body):
@@ -676,10 +711,11 @@ def web_text(headers, body):
         return "", "", clean_text(decoded)
     parser = PageText()
     parser.feed(decoded)
+    content = parser.primary_text if parser.saw_primary else parser.text
     return (
         compact(html.unescape(" ".join(parser.title)), 140),
         compact(html.unescape(parser.description), 300),
-        clean_text(html.unescape("\n".join(parser.text))),
+        clean_text(html.unescape("\n".join(content))),
     )
 
 
@@ -702,7 +738,7 @@ def acquire_web(reference):
             if status < 200 or status >= 300:
                 raise ValueError(f"HTTP {status}")
             title, description, content = web_text(headers, body)
-            thin_page = len(content) < 160 and not description
+            thin_page = len(content) < 160
             return observation(
                 reference,
                 "web",
