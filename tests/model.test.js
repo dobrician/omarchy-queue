@@ -461,7 +461,7 @@ test('finalizer marks bounded limitations without inventing approvals', t => {
   fs.writeFileSync(iconsFile, JSON.stringify(['folder', 'global']))
   fs.writeFileSync(outputFile, JSON.stringify({
     priority: 'none', id: 'forged', title: 'Limited reference',
-    description: 'Only a bounded summary was available.', icon: 'folder'
+    description: 'Only a bounded summary was available.', icon: 'folder', sourceRead: false
   }))
   const finalizer = path.join(__dirname, '..', 'bin', 'omarchy-q-finalize')
   const finalize = (context, approvalState) => {
@@ -497,6 +497,10 @@ test('finalizer marks bounded limitations without inventing approvals', t => {
   assert.equal(authenticated.approvalAgent, '')
   assert.equal(authenticated.failed, undefined)
 
+  fs.writeFileSync(outputFile, JSON.stringify({
+    priority: 'none', id: 'forged', title: 'Limited reference',
+    description: 'The native read returned source details.', icon: 'folder', sourceRead: true
+  }))
   const approved = finalize(authenticated, 'approved')
   assert.equal(approved.safeModeLimited, false)
   assert.equal(approved.failed, undefined)

@@ -344,6 +344,7 @@ Scope {
       return
     root.setItems(Model.markUndone(root.items, uid))
     root.save()
+    root.kickParse()
     root.say("Reactivated")
   }
 
@@ -372,6 +373,7 @@ Scope {
     root.cancelParse(uid)
     if (current && current.status === "done") {
       root.setItems(Model.markUndone(root.items, uid))
+      root.kickParse()
       root.say("Undone")
     } else {
       root.setItems(Model.markDone(root.items, uid))

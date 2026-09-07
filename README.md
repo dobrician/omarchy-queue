@@ -128,7 +128,7 @@ Q(ueue) remembers these settings in `~/.local/state/omarchy/q.json`:
 ## Development
 
 ```bash
-node --test tests/model.test.js
+node --test tests/*.test.js
 omarchy-plugin-validate .
 ```
 

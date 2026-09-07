@@ -21,10 +21,13 @@ function main() {
   const allowed = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
     .map(Model.normalizeIcon)
     .filter(Boolean)
-  const parsed = Model.parseAgentOutput(fs.readFileSync(process.argv[4], "utf8")) || {}
+  const parsed = Model.parseAgentOutput(fs.readFileSync(process.argv[4], "utf8"))
+  if (!parsed)
+    throw new Error("provider returned no usable card")
   const agent = String(process.argv[5] || "").toLowerCase()
-  const approved = process.argv[6] === "approved"
-  const limited = context.safe_mode_limited === true && !approved
+  const nativeToolSucceeded = process.argv[6] === "approved"
+  const sourceRead = parsed.sourceRead === true
+  const limited = context.safe_mode_limited === true && !(nativeToolSucceeded && sourceRead)
   const proposedIcon = Model.normalizeIcon(parsed.icon)
   const defaultIcon = Model.normalizeIcon(context.default_icon)
   const icon = allowed.includes(proposedIcon)

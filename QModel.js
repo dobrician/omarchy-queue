@@ -60,13 +60,27 @@ function restoredUid(value, addedAt, seen) {
   return uid
 }
 
-function uriScheme(text) {
+function rawUriScheme(text) {
   var match = String(text || "").trim().match(/^([A-Za-z][A-Za-z0-9+.-]*):/)
   return match ? match[1].toLowerCase() : ""
 }
 
+function uriScheme(text) {
+  var value = String(text || "").trim()
+  var scheme = rawUriScheme(value)
+  if (!scheme)
+    return ""
+  var rest = value.slice(scheme.length + 1)
+  // Rejecting whitespace in registered and custom schemes keeps notes such as
+  // "Meeting: review" as text. Local file URIs are handled separately and may
+  // contain spaces. Scheme-only references remain valid for compatibility.
+  if (/^\s/.test(rest) || (scheme !== "file" && /\s/.test(rest)))
+    return ""
+  return scheme
+}
+
 function blockedReferenceScheme(text) {
-  var scheme = uriScheme(text)
+  var scheme = rawUriScheme(text)
   return scheme === "javascript" || scheme === "vbscript" || scheme === "data"
 }
 
@@ -103,11 +117,13 @@ function normalizeReference(text) {
     return ""
   if (value.charAt(0) === "/")
     return fileUriFromPath(value)
-  var scheme = uriScheme(value)
+  var scheme = rawUriScheme(value)
   if (!scheme || blockedReferenceScheme(value))
     return ""
   if (scheme === "file")
     return canonicalLocalFileUri(value)
+  if (!uriScheme(value))
+    return ""
   return value
 }
 
@@ -372,7 +388,7 @@ function referencesFromText(raw) {
       references.push({ reference: reference, line: i })
       continue
     }
-    if (uriScheme(line))
+    if (blockedReferenceScheme(line))
       sawRejectedUri = true
     else
       candidates.push({ text: line, line: i })
@@ -393,14 +409,14 @@ function referencesFromText(raw) {
 }
 
 function entriesFromClipboard(text, html) {
-  var raw = str(text).trim()
-  var reference = normalizeReference(raw)
-  if (reference)
-    return [reference]
+  var raw = decodeDropText(text).trim()
+  var parsed = referencesFromText(raw)
+  if (parsed.references.length)
+    return parsed.references
   var markup = str(html).trim()
   if (markup && urlsFromHtml(markup).length)
     return [markup]
-  var plain = collapseSpace(raw)
+  var plain = parsed.text
   if (plain)
     return [plain]
   return []
@@ -632,7 +648,13 @@ function extractJsonObject(text) {
 }
 
 function looksLikeItem(obj) {
-  return !!(obj && typeof obj === "object" && (obj.title !== undefined || obj.link !== undefined || obj.description !== undefined))
+  return !!(obj && typeof obj === "object" && !Array.isArray(obj) &&
+            (obj.title !== undefined || obj.link !== undefined || obj.description !== undefined))
+}
+
+function itemFromOutputValue(value) {
+  var candidate = typeof value === "string" ? extractJsonObject(value) : value
+  return looksLikeItem(candidate) ? candidate : null
 }
 
 function parseAgentOutput(text) {
@@ -641,16 +663,14 @@ function parseAgentOutput(text) {
     return null
   if (looksLikeItem(obj))
     return obj
-  if (typeof obj.result === "string")
-    return extractJsonObject(obj.result)
-  if (looksLikeItem(obj.result))
-    return obj.result
-  var structured = obj.structuredOutput !== undefined
-    ? obj.structuredOutput
-    : obj.structured_output
-  if (typeof structured === "string")
-    return extractJsonObject(structured)
-  if (looksLikeItem(structured))
+  var result = itemFromOutputValue(obj.result)
+  if (result)
+    return result
+  var structured = itemFromOutputValue(obj.structuredOutput)
+  if (structured)
+    return structured
+  structured = itemFromOutputValue(obj.structured_output)
+  if (structured)
     return structured
   return null
 }
@@ -765,9 +785,21 @@ function markDone(items, uid) {
   if (index < 0)
     return list
   var copy = copyItem(list[index])
+  // A completed card can be put back exactly where its work left off. Only
+  // parseable work needs that memory: ready cards and notes must stay ready.
+  var resumeStatus = normalizeStatus(copy.status)
+  if (resumeStatus === "approval")
+    resumeStatus = "pending"
+  if (resumeStatus === "pending" || resumeStatus === "failed")
+    copy.resumeStatus = resumeStatus
+  else
+    delete copy.resumeStatus
   copy.status = "done"
   copy.approvalRequired = false
   copy.approvalAgent = ""
+  delete copy.approvalAction
+  delete copy.approvalReason
+  delete copy.approvalDetail
   list.splice(index, 1)
   list.splice(activeCount(list), 0, copy)
   return list
@@ -779,7 +811,10 @@ function markUndone(items, uid) {
   if (index < 0)
     return list
   var copy = copyItem(list[index])
-  copy.status = "ready"
+  var resumeStatus = normalizeStatus(copy.resumeStatus)
+  copy.status = resumeStatus === "pending" || resumeStatus === "failed"
+              ? resumeStatus : "ready"
+  delete copy.resumeStatus
   list.splice(index, 1)
   list.unshift(copy)
   return list
@@ -1078,6 +1113,9 @@ function serialize(items, pinned, reveal, edge, handle, screen, width) {
       priority: normalizePriority(item.priority),
       icon: catalogIcon(item.icon, item.kind, item.link),
       safeModeLimited: item.safeModeLimited === true,
+      resumeStatus: item.status === "done" &&
+                    (item.resumeStatus === "pending" || item.resumeStatus === "failed")
+                    ? item.resumeStatus : "",
       addedAt: item.addedAt || 0,
       parseMs: typeof item.parseMs === "number" && isFinite(item.parseMs) ? Math.max(0, Math.round(item.parseMs)) : 0
     }
@@ -1141,6 +1179,9 @@ function deserialize(text) {
       icon: catalogIcon(entry.icon, link ? "link" : "text", link),
       safeModeLimited: entry.safeModeLimited === true
                        && !(hadLegacySafePrefix && restoredStatus === "ready"),
+      resumeStatus: restoredStatus === "done"
+                    && (entry.resumeStatus === "pending" || entry.resumeStatus === "failed")
+                    ? entry.resumeStatus : "",
       approvalRequired: false,
       approvalAgent: "",
       addedAt: typeof entry.addedAt === "number" && isFinite(entry.addedAt) ? entry.addedAt : 0,

@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["priority", "id", "title", "description", "icon"],
+  "required": ["priority", "id", "title", "description", "icon", "sourceRead"],
   "properties": {
     "priority": {
       "type": "string",
@@ -27,6 +27,10 @@
       "maxLength": 80,
       "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
       "description": "One Solar Line Duotone slug from the allowed catalog included in the prompt. Never invent a slug."
+    },
+    "sourceRead": {
+      "type": "boolean",
+      "description": "True only when a native tool actually read content from the exact dropped reference. False for bounded observations, discovery or help results, login or authentication shells, errors, denied actions, and failed reads."
     }
   }
 }
