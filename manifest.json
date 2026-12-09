@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dc.q",
   "name": "Q(ueue)",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": "Ciprian Dobrea",
   "license": "MIT",
   "homepage": "https://github.com/dobrician/omarchy-queue",

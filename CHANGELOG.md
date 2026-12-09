@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2 - 2026-12-09
+
+- The panel opens after 500 ms over the handle. The hover delay increases linearly to 1 second at the farthest point on the edge.
+- Moving along the edge adjusts the wait while keeping the time already spent hovering. Leaving the edge cancels the pending reveal.
+
 ## 1.2.1 - 2026-09-07
 
 - Fixed cancellation so provider subprocess groups are cleaned up reliably.

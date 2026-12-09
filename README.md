@@ -54,6 +54,10 @@ omarchy-q position right
 omarchy-q pin
 ```
 
+Hover over the panel handle for half a second to open the panel. The wait grows
+to one second as you move farther from the handle along the edge. Click the
+handle to open the panel immediately.
+
 Click a card to open its reference. Hover a card to see its full title,
 description, and reference. Header actions appear while the panel is hovered or
 receiving a drag; the pin remains available at all times.
