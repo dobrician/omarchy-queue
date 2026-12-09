@@ -48,7 +48,8 @@ Scope {
 
   // Hovering the hot edge opens the shelf after a short dwell, so brushing
   // past the screen edge on the way somewhere else does not fling it open.
-  readonly property int revealDelay: 220
+  readonly property int revealDelay: 500
+  readonly property int farEdgeRevealDelay: 1000
   readonly property int hideDelay: 420
 
   // `show` from the IPC has no pointer behind it, so nothing will ever leave
@@ -124,6 +125,8 @@ Scope {
   property bool safeModeActive: true
   property int modeGeneration: 0
   property bool modeRefreshPending: false
+  property double revealEnteredAt: 0
+  property double revealDeadline: 0
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string pluginRoot: homeDir + "/.config/omarchy/plugins/dc.q"
@@ -135,9 +138,49 @@ Scope {
   // ------------------------------------------------------------- behaviour
 
   function stopTimers() {
-    revealTimer.stop()
+    root.cancelReveal()
     hideTimer.stop()
     lingerTimer.stop()
+  }
+
+  function cancelReveal() {
+    revealTimer.stop()
+    root.revealEnteredAt = 0
+    root.revealDeadline = 0
+  }
+
+  function scheduleReveal(delay) {
+    var now = Date.now()
+    if (root.revealEnteredAt === 0)
+      root.revealEnteredAt = now
+
+    var deadline = root.revealEnteredAt + delay
+    if (revealTimer.running && deadline === root.revealDeadline)
+      return
+
+    root.revealDeadline = deadline
+    var remaining = deadline - now
+    if (remaining <= 0) {
+      root.show()
+      return
+    }
+
+    revealTimer.interval = remaining
+    revealTimer.restart()
+  }
+
+  function revealTimerFired() {
+    if (!root.surfaceHovered || !root.revealsOnHover || root.opened) {
+      root.cancelReveal()
+      return
+    }
+    var remaining = root.revealDeadline - Date.now()
+    if (remaining <= 0) {
+      root.show()
+      return
+    }
+    revealTimer.interval = remaining
+    revealTimer.restart()
   }
 
   function show() {
@@ -200,7 +243,7 @@ Scope {
   function setReveal(value) {
     root.reveal = Model.normalizeReveal(value)
     if (!root.revealsOnHover)
-      revealTimer.stop()
+      root.cancelReveal()
     root.save()
     root.say(root.revealsOnHover ? "Opens when you rest on the edge"
                                  : "Opens when you click the handle")
@@ -1098,7 +1141,7 @@ Scope {
   Timer {
     id: revealTimer
     interval: root.revealDelay
-    onTriggered: if (root.surfaceHovered) root.show()
+    onTriggered: root.revealTimerFired()
   }
 
   Timer {
@@ -1309,6 +1352,7 @@ Scope {
     // start closed unless the shelf is pinned, because an unpinned shelf that
     // came back open has no hover to fall out of.
     Component.onCompleted: {
+      root.cancelReveal()
       root.surfaceHovered = false
       root.dragOverSurface = false
       if (!root.pinned)
@@ -1316,6 +1360,7 @@ Scope {
     }
 
     Component.onDestruction: {
+      root.cancelReveal()
       root.surfaceHovered = false
       root.dragOverSurface = false
     }
@@ -1353,6 +1398,20 @@ Scope {
       height: window.height
     }
 
+    function revealDelayAt(pointerY) {
+      var top = handle.y
+      var bottom = handle.y + handle.height
+      if (pointerY >= top && pointerY <= bottom)
+        return root.revealDelay
+
+      var distance = pointerY < top ? top - pointerY : pointerY - bottom
+      var farthest = Math.max(top, window.height - bottom)
+      if (farthest <= 0)
+        return root.revealDelay
+      var ratio = Math.min(1, distance / farthest)
+      return root.revealDelay + Math.round((root.farEdgeRevealDelay - root.revealDelay) * ratio)
+    }
+
     HoverHandler {
       id: surfaceHover
       onHoveredChanged: {
@@ -1360,12 +1419,16 @@ Scope {
         if (hovered) {
           hideTimer.stop()
           if (!root.opened && root.revealsOnHover)
-            revealTimer.restart()
+            root.scheduleReveal(window.revealDelayAt(point.position.y))
         } else {
-          revealTimer.stop()
+          root.cancelReveal()
           if (root.opened && !root.pinned)
             hideTimer.restart()
         }
+      }
+      onPointChanged: {
+        if (hovered && !root.opened && root.revealsOnHover)
+          root.scheduleReveal(window.revealDelayAt(point.position.y))
       }
     }
 
@@ -1386,7 +1449,7 @@ Scope {
           return
         drag.accept(Qt.CopyAction)
         hideTimer.stop()
-        revealTimer.stop()
+        root.cancelReveal()
         root.opened = true
       }
 
